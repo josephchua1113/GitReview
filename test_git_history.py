@@ -1379,6 +1379,7 @@ class ParseLogTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 import http.server
+import json
 import sys
 import threading
 import time
@@ -1391,9 +1392,11 @@ class FakeBitbucket:
     /scm/<PROJECT>/<repo>.git, using `git http-backend` on the bare repositories in
     `remotes_dir`. Every request must carry `Authorization: Bearer <token>`."""
 
-    def __init__(self, remotes_dir, tokens):
+    def __init__(self, remotes_dir, tokens, projects=None):
         self.remotes_dir = remotes_dir
         self.tokens = tokens            # project -> token
+        self.projects = projects or {}  # project -> repository slugs (REST API listing)
+        self.page_cap = 2               # small pages, so paging is always exercised
         self.requests = []              # (method, path, authorization header)
         self.delay = 0                  # seconds to wait before answering a fetch
         fake = self
@@ -1410,6 +1413,7 @@ class FakeBitbucket:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
+        self.server.handle_error = lambda *a: None     # a client stopped by a timeout test
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -1436,6 +1440,9 @@ class FakeBitbucket:
         body = self._read_body(h) if h.command == "POST" else b""
         if self.delay and b"command=fetch" in body:     # slow down downloads only
             time.sleep(self.delay)
+        if path.startswith("/rest/"):
+            self.handle_rest(h, path, query, auth)
+            return
         m = re.match(r"^/scm/([^/]+)/([^/]+\.git)(/.*)$", path)
         if not m:
             h.send_error(404)
@@ -1476,6 +1483,40 @@ class FakeBitbucket:
         h.wfile.write(payload)
 
 
+    def send_json(self, h, status, data):
+        body = json.dumps(data).encode()
+        h.send_response(status)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(body)))
+        h.end_headers()
+        h.wfile.write(body)
+
+    def handle_rest(self, h, path, query, auth):
+        """GET /rest/api/1.0/projects/<KEY>/repos?start=&limit= (Bitbucket Server format)."""
+        m = re.match(r"^/rest/api/1\.0/projects/([^/]+)/repos$", path)
+        if not m:
+            self.send_json(h, 404, {"errors": [{"message": "No such resource."}]})
+            return
+        key = urllib.parse.unquote(m.group(1))
+        if key not in self.projects:
+            self.send_json(h, 404, {"errors": [{"message": f"Project {key} does not exist."}]})
+            return
+        if auth != f"Bearer {self.tokens.get(key)}":
+            self.send_json(h, 401, {"errors": [{"message": "Authentication failed."}]})
+            return
+        params = urllib.parse.parse_qs(query)
+        start = int(params.get("start", ["0"])[0])
+        limit = min(int(params.get("limit", ["25"])[0]), self.page_cap)
+        slugs = self.projects[key]
+        page = slugs[start:start + limit]
+        data = {"values": [{"slug": sl, "name": sl, "project": {"key": key}} for sl in page],
+                "start": start, "size": len(page), "limit": limit,
+                "isLastPage": start + limit >= len(slugs)}
+        if not data["isLastPage"]:
+            data["nextPageStart"] = start + limit
+        self.send_json(h, 200, data)
+
+
 REPO_SLUGS = ["alpha", "beta", "gamma", "delta", "eta", "theta", "iota", "epsilon", "zeta"]
 
 
@@ -1486,7 +1527,9 @@ class BitbucketModeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fx = Fixture()
-        cls.server = FakeBitbucket(cls.fx.remotes, {"SG": TOKEN, "OTHER": "other-token-42"})
+        cls.server = FakeBitbucket(cls.fx.remotes, {"SG": TOKEN, "OTHER": "other-token-42", "EMPTY": TOKEN},
+                                   {"SG": list(REPO_SLUGS), "OTHER": ["delta", "eta", "alpha"],
+                                    "EMPTY": []})
         cls.local_report, _ = run_report(cls.fx.repos)
 
     @classmethod
@@ -1606,9 +1649,9 @@ class BitbucketModeTests(unittest.TestCase):
 
     def test_fetch_gets_two_branches_without_file_contents(self):
         s = self.settings(repos=["SG/alpha"])
-        repo = s.repos[0]
+        repo = gh.BitbucketRepo("SG", "alpha")
         folder = tempfile.mkdtemp(dir=self.base_dir)
-        with gh.git_session(gh.bitbucket_git_session(s, repo)):
+        with gh.git_session(gh.bitbucket_git_session(s, repo.project)):
             path = gh.init_temp_repo(folder, s.clone_url(repo), "origin", "blob:none")
             gh.fetch_branches(path, "origin", ["origin/" + TARGET, "origin/hotfix/SG_19.17.1"], "blob:none")
             refs = gh.run_git(path, ["for-each-ref", "--format=%(refname)"]).split()
@@ -1685,6 +1728,85 @@ class BitbucketModeTests(unittest.TestCase):
         self.assertNotIn("abc123", cm.exception.stderr)
         self.assertEqual(gh.redact("x abc123 y", ["abc123"]), "x *** y")
         self.assertNotIn(TOKEN, repr(self.settings()))
+
+    # ---- whole projects ------------------------------------------------------
+
+    def test_whole_project_is_listed_and_fetched(self):
+        rep, logs = self.run_bb(self.settings(repos=["SG"]))
+        self.assertEqual(sorted(r.name for r in rep.repos), sorted(f"SG/{s}" for s in REPO_SLUGS))
+        local = {r.name: r for r in self.local_report.repos}
+        for r in rep.repos:
+            loc = local[r.name.split("/", 1)[1]]
+            self.assertEqual((r.state, [c.hash for c in r.commits]), (loc.state, [c.hash for c in loc.commits]))
+        rest = [p for _, p, _ in self.server.requests if p.startswith("/rest/")]
+        self.assertEqual(len(rest), 5)                     # 9 repositories, 2 per page
+        self.assertIn("Project SG: 9 repositories", logs)
+        self.assertEqual(self.work_folders(), [])
+
+    def test_project_and_its_repo_listed_once(self):
+        rep, logs = self.run_bb(self.settings(repos=["SG/alpha", "SG", "sg/delta"]))
+        names = [r.name for r in rep.repos]
+        self.assertEqual(len(names), len(REPO_SLUGS))
+        self.assertEqual(len({n.casefold() for n in names}), len(REPO_SLUGS))
+        self.assertEqual(names[0], "SG/alpha")             # PROJECT_REPOS order is kept
+        self.assertIn("  [SG/alpha] listed more than once; processed once", logs)
+
+    def test_mixed_projects_with_one_token_per_project(self):
+        s = gh.load_bitbucket_settings(self.server.url, {"SG": TOKEN, "OTHER": "other-token-42"},
+                                       self.base_dir, ["OTHER", "SG/beta"], 2, "blob:none", 60)
+        rep, logs = self.run_bb(s)
+        self.assertEqual([r.name for r in rep.repos], ["OTHER/alpha", "OTHER/delta", "OTHER/eta", "SG/beta"])
+        self.assertEqual([r.state for r in rep.repos],
+                         [gh.STATE_CHANGES, gh.STATE_CHANGES, gh.STATE_CHANGES, gh.STATE_NO_CHANGE])
+        self.assertNotIn("other-token-42", "\n".join(logs) + rep.html)
+
+    def test_unknown_project_is_an_error_and_others_continue(self):
+        rep, logs = self.run_bb(self.settings(repos=["NOPE", "EMPTY", "SG/alpha"]))
+        by_name = {r.name: r for r in rep.repos}
+        self.assertEqual(set(by_name), {"NOPE", "SG/alpha"})
+        self.assertEqual(by_name["NOPE"].state, gh.STATE_ERROR)
+        self.assertIn("Could not list the repositories of project `NOPE`", by_name["NOPE"].reason)
+        self.assertIn("HTTP 404", by_name["NOPE"].reason)
+        self.assertIn("Project NOPE does not exist.", by_name["NOPE"].reason)
+        self.assertEqual(by_name["SG/alpha"].state, gh.STATE_CHANGES)
+        self.assertIn("Project EMPTY: 0 repositories", logs)
+        self.assertIn("NOPE", rep.html)
+
+    def test_project_listing_with_wrong_token_masks_it(self):
+        bad = "WRONG-token-123"
+        rep, logs = self.run_bb(self.settings(repos=["SG"], token=bad))
+        self.assertEqual([r.name for r in rep.repos], ["SG"])
+        self.assertIn("HTTP 401", rep.repos[0].reason)
+        self.assertNotIn(bad, "\n".join(logs) + rep.html + rep.repos[0].reason)
+        rest = [(p, a) for _, p, a in self.server.requests if p.startswith("/rest/")]
+        self.assertEqual(rest, [("/rest/api/1.0/projects/SG/repos", f"Bearer {bad}")])
+
+    def test_rest_api_redirect_is_not_followed(self):
+        handler = gh._NoRedirect()
+        with self.assertRaises(gh.BitbucketApiError) as cm:
+            handler.redirect_request(None, None, 302, "Found", {}, "https://elsewhere.example/x")
+        self.assertIn("redirect", str(cm.exception))
+
+    def test_repo_list_urls(self):
+        server = gh.load_bitbucket_settings("https://bb.example.com/ctx", "t", self.base_dir, ["PAY"])
+        self.assertEqual(gh.repo_list_url(server, "PAY", 0),
+                         "https://bb.example.com/ctx/rest/api/1.0/projects/PAY/repos?start=0&limit=100")
+        self.assertEqual(gh.repo_list_url(server, "~jo.ng", 100),
+                         "https://bb.example.com/ctx/rest/api/1.0/users/jo.ng/repos?start=100&limit=100")
+        cloud = gh.load_bitbucket_settings("https://bitbucket.org", "t", self.base_dir, ["ws"])
+        self.assertEqual(gh.repo_list_url(cloud, "ws", 2),
+                         "https://api.bitbucket.org/2.0/repositories/ws?pagelen=100&page=2")
+
+    def test_broken_paging_stops(self):
+        s = self.settings(repos=["SG"])
+        answers = iter([{"values": [{"slug": "a"}], "isLastPage": False, "nextPageStart": 0}])
+        with mock.patch.object(gh, "http_get_json", side_effect=lambda *a: next(answers)):
+            with self.assertRaises(gh.BitbucketApiError):
+                gh.list_project_repos(s, "SG")
+        with mock.patch.object(gh, "http_get_json",
+                               return_value={"values": [{"slug": "../x"}], "isLastPage": True}):
+            with self.assertRaises(gh.BitbucketApiError):
+                gh.list_project_repos(s, "SG")
 
     # ---- failures and cleanup ----------------------------------------------
 
@@ -1811,14 +1933,18 @@ except KeyboardInterrupt:
                   project_repos=["PAY/api", "CORE/web"])
         s = gh.load_bitbucket_settings(**ok)
         self.assertEqual(s.url, "https://bb.example.com")
-        self.assertEqual(s.clone_url(s.repos[0]), "https://bb.example.com/scm/PAY/api.git")
-        self.assertEqual([r.name for r in s.repos], ["PAY/api", "CORE/web"])
+        self.assertEqual(s.clone_url(gh.BitbucketRepo("PAY", "api")), "https://bb.example.com/scm/PAY/api.git")
+        self.assertEqual([e.text for e in s.entries], ["PAY/api", "CORE/web"])
         cloud = gh.load_bitbucket_settings(**{**ok, "url": "https://bitbucket.org"})
-        self.assertEqual(cloud.clone_url(cloud.repos[0]), "https://bitbucket.org/PAY/api.git")
-        self.assertTrue(gh.auth_header_value(cloud, cloud.repos[0]).startswith("Basic "))
+        self.assertEqual(cloud.clone_url(gh.BitbucketRepo("PAY", "api")), "https://bitbucket.org/PAY/api.git")
+        self.assertTrue(gh.auth_header_value(cloud, "PAY").startswith("Basic "))
+        mixed = gh.load_bitbucket_settings(**{**ok, "project_repos": ["PAY", " CORE/web ", "~jo"]})
+        self.assertEqual([(e.project, e.slug) for e in mixed.entries],
+                         [("PAY", None), ("CORE", "web"), ("~jo", None)])
         bad_cases = [
             {"url": "https://user:pw@bb.example.com"}, {"url": "bb.example.com"},
-            {"project_repos": []}, {"project_repos": ["api"]}, {"project_repos": ["A/b/c"]},
+            {"project_repos": []}, {"project_repos": [""]}, {"project_repos": ["A/b/c"]},
+            {"project_repos": ["PAY/"]}, {"project_repos": ["/api"]}, {"project_repos": ["PAY", "pay"]},
             {"project_repos": ["PAY/api", "pay/API"]}, {"project_repos": "PAY/api"},
             {"token": ""}, {"token": "a b"}, {"token": "a\nb"}, {"token": {"PAY": "x"}},
             {"token": None}, {"base_dir": ""},
@@ -1846,7 +1972,7 @@ except KeyboardInterrupt:
             self.assertEqual(gh.main(), 0)
         self.assertIn("[SG/alpha] changes", so.getvalue())
         self.assertNotIn(TOKEN, so.getvalue())
-        with mock.patch.multiple(gh, PROJECT_REPOS=["bad"]), \
+        with mock.patch.multiple(gh, PROJECT_REPOS=["A/b/c"], BITBUCKET_TOKEN=TOKEN), \
              contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(gh.main(), 2)
         self.assertIn("PROJECT_REPOS", err.getvalue())

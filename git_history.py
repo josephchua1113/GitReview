@@ -33,12 +33,14 @@ DIFF_URL_TEMPLATE = None                    # only needed for self-hosted / unre
 BITBUCKET_URL   = "https://bitbucket.mycompany.com"   # Bitbucket address (add the context path if any)
 BITBUCKET_TOKEN = ""                        # HTTP access token, or one per project: {"PAY": "...", "CORE": "..."}
 BASE_DIR        = "/path/to/work"           # temporary repositories go in BASE_DIR/_work
-PROJECT_REPOS   = []                        # e.g. ["PAY/api-service", "CORE/web"]; [] = local mode
+PROJECT_REPOS   = []                        # e.g. ["PAY", "CORE/web"]: whole project or one repo; [] = local mode
 PARALLEL_REPOS  = 3                         # repositories fetched at the same time (1 = one at a time)
 FETCH_FILTER    = "blob:none"               # download file contents only when needed (None = everything)
 FETCH_TIMEOUT   = 600                       # seconds before one git command is stopped (None = no limit)
 #
-# Bitbucket mode: for each "PROJECT/repo" the script lists the branches without
+# Bitbucket mode: a "PROJECT" entry means every repository of that project (listed
+#   from the Bitbucket REST API with the same token); "PROJECT/repo" means one
+#   repository. For each repository the script lists the branches without
 #   downloading anything, then, only if the target and a base branch exist, fetches
 #   just those two branches into a new folder under BASE_DIR/_work, builds that
 #   repository's part of the pages, and deletes the folder. At most PARALLEL_REPOS
@@ -88,6 +90,7 @@ import datetime as _dt
 import gzip
 import hashlib
 import html
+import json
 import os
 import re
 import string
@@ -99,7 +102,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 
@@ -1138,7 +1143,10 @@ def process_repo(cfg: Config, name: str, log: Callable[[str], None]) -> RepoRepo
 # Bitbucket mode: fetch each repository into a temporary folder, then delete it
 # --------------------------------------------------------------------------
 #
-# Used when PROJECT_REPOS is not empty. For each "PROJECT/repo":
+# Used when PROJECT_REPOS is not empty. An entry "PROJECT" means every repository of
+# that project, read from the Bitbucket REST API; "PROJECT/repo" means one repository.
+# The two kinds can be mixed; a repository listed twice is processed once.
+# For each repository:
 #   1. `git ls-remote` lists the branches. Nothing is downloaded. Branch selection runs
 #      on this list, so a repository with no target, no base or a tie never touches disk.
 #   2. `git init --bare` in a new folder under BASE_DIR/_work, then `git remote add`.
@@ -1157,6 +1165,8 @@ WORK_MARKER_FILE = "git-review-temp-folder.txt"   # only folders with this file 
 TEMP_REPO_NAME = "repo.git"                       # the bare repository inside a temporary folder
 MIN_GIT_VERSION = (2, 31)                         # GIT_CONFIG_COUNT needs git 2.31
 BRANCH_LIST_WORKERS = 8                           # parallel `git ls-remote` calls (no disk use)
+REPO_LIST_PAGE_SIZE = 100                         # repositories per REST API page
+REPO_LIST_MAX_PAGES = 1000                        # stop instead of looping on a broken answer
 DELETE_RETRY_DELAYS = (0.5, 1, 2, 3, 4)           # seconds between delete attempts (Windows locks)
 
 # Settings for each temporary repository: no background jobs that could keep files
@@ -1186,11 +1196,22 @@ class BitbucketRepo:
 
 
 @dataclasses.dataclass(frozen=True)
+class RepoEntry:
+    """One PROJECT_REPOS entry: a whole project ("PAY") or one repository ("PAY/api")."""
+    project: str
+    slug: Optional[str] = None
+
+    @property
+    def text(self) -> str:
+        return f"{self.project}/{self.slug}" if self.slug else self.project
+
+
+@dataclasses.dataclass(frozen=True)
 class BitbucketSettings:
     url: str                               # e.g. "https://bitbucket.mycompany.com"
     tokens: Tuple[Tuple[str, str], ...]    # (project key, token); project "" = every project
     base_dir: str
-    repos: Tuple[BitbucketRepo, ...]
+    entries: Tuple[RepoEntry, ...]
     parallel: int = 3
     fetch_filter: Optional[str] = "blob:none"
     timeout: Optional[float] = None
@@ -1208,29 +1229,31 @@ class BitbucketSettings:
             return f"{self.url}/{repo.project}/{repo.slug}.git"
         return f"{self.url}/scm/{repo.project}/{repo.slug}.git"
 
-    def token_for(self, repo: BitbucketRepo) -> Optional[str]:
-        by_project = {project.casefold(): token for project, token in self.tokens}
-        return by_project.get(repo.project.casefold(), by_project.get(""))
+    def token_for(self, project: str) -> Optional[str]:
+        by_project = {key.casefold(): token for key, token in self.tokens}
+        return by_project.get(project.casefold(), by_project.get(""))
 
     def all_secrets(self) -> Tuple[str, ...]:
-        return tuple(s for repo in self.repos for s in auth_secrets(self, repo))
+        return tuple(s for _, token in self.tokens for s in token_forms(token))
 
     def __repr__(self) -> str:   # never print tokens, even by accident
-        return f"BitbucketSettings(url={self.url!r}, repos={len(self.repos)}, tokens=***)"
+        return f"BitbucketSettings(url={self.url!r}, entries={len(self.entries)}, tokens=***)"
 
 
 # ---- settings -------------------------------------------------------------
 
-def parse_project_repo(entry) -> BitbucketRepo:
-    """"PAY/api-service" -> BitbucketRepo("PAY", "api-service")."""
-    if not isinstance(entry, str) or entry.count("/") != 1:
-        raise ConfigError(f"PROJECT_REPOS entry {entry!r} must look like 'PROJECT/repo', "
-                          "for example 'PAY/api-service'.")
-    project, slug = entry.strip().split("/")
-    if not _PROJECT_KEY_RE.match(project) or not _REPO_SLUG_RE.match(slug) or slug in (".", ".."):
-        raise ConfigError(f"PROJECT_REPOS entry {entry!r} must look like 'PROJECT/repo', "
-                          "using letters, digits, '.', '_' and '-' only.")
-    return BitbucketRepo(project, slug)
+def parse_repo_entry(entry) -> RepoEntry:
+    """"PAY" -> RepoEntry("PAY") (whole project); "PAY/api" -> RepoEntry("PAY", "api")."""
+    usage = ("must be 'PROJECT' or 'PROJECT/repo', for example 'PAY' or 'PAY/api-service', "
+             "using letters, digits, '.', '_' and '-' only.")
+    if not isinstance(entry, str) or entry.strip().count("/") > 1:
+        raise ConfigError(f"PROJECT_REPOS entry {entry!r} {usage}")
+    project, _, slug = entry.strip().partition("/")
+    if not _PROJECT_KEY_RE.match(project):
+        raise ConfigError(f"PROJECT_REPOS entry {entry!r} {usage}")
+    if "/" in entry and (not _REPO_SLUG_RE.match(slug) or slug in (".", "..")):
+        raise ConfigError(f"PROJECT_REPOS entry {entry!r} {usage}")
+    return RepoEntry(project, slug or None)
 
 
 def _check_token(token, label: str) -> str:
@@ -1255,13 +1278,13 @@ def load_bitbucket_settings(url, token, base_dir, project_repos, parallel=3,
     url = url.strip().rstrip("/")
 
     if not isinstance(project_repos, (list, tuple)) or not project_repos:
-        raise ConfigError("PROJECT_REPOS must be a list such as ['PAY/api-service', 'CORE/web'].")
-    repos = tuple(parse_project_repo(e) for e in project_repos)
+        raise ConfigError("PROJECT_REPOS must be a list such as ['PAY', 'CORE/web'].")
+    entries = tuple(parse_repo_entry(e) for e in project_repos)
     seen = set()
-    for repo in repos:
-        key = repo.name.casefold()
+    for entry in entries:
+        key = entry.text.casefold()
         if key in seen:
-            raise ConfigError(f"PROJECT_REPOS lists {repo.name!r} more than once.")
+            raise ConfigError(f"PROJECT_REPOS lists {entry.text!r} more than once.")
         seen.add(key)
 
     if isinstance(token, dict):
@@ -1287,8 +1310,8 @@ def load_bitbucket_settings(url, token, base_dir, project_repos, parallel=3,
                                 or timeout <= 0):
         raise ConfigError("FETCH_TIMEOUT must be None or a number of seconds above 0.")
 
-    settings = BitbucketSettings(url, tokens, base_dir, repos, parallel, fetch_filter, timeout)
-    missing = [r.name for r in repos if settings.token_for(r) is None]
+    settings = BitbucketSettings(url, tokens, base_dir, entries, parallel, fetch_filter, timeout)
+    missing = [e.text for e in entries if settings.token_for(e.project) is None]
     if missing:
         raise ConfigError("BITBUCKET_TOKEN has no token for: " + ", ".join(missing))
     return settings
@@ -1296,22 +1319,25 @@ def load_bitbucket_settings(url, token, base_dir, project_repos, parallel=3,
 
 # ---- token -> git ---------------------------------------------------------
 
-def auth_header_value(settings: BitbucketSettings, repo: BitbucketRepo) -> str:
-    """The HTTP Authorization value. Bitbucket Server / Data Center HTTP access tokens
-    use Bearer. Bitbucket Cloud access tokens use Basic with user x-token-auth."""
-    token = settings.token_for(repo)
+def auth_header_value(settings: BitbucketSettings, project: str) -> str:
+    """The HTTP Authorization value git sends. Bitbucket Server / Data Center HTTP access
+    tokens use Bearer. Bitbucket Cloud access tokens use Basic with user x-token-auth."""
+    token = settings.token_for(project)
     if settings.is_cloud:
-        return "Basic " + base64.b64encode(f"x-token-auth:{token}".encode()).decode()
+        return "Basic " + _cloud_basic(token)
     return f"Bearer {token}"
 
 
-def auth_secrets(settings: BitbucketSettings, repo: BitbucketRepo) -> Tuple[str, ...]:
-    """Every form of the token that must never be shown."""
-    header = auth_header_value(settings, repo)
-    return (settings.token_for(repo), header.split(" ", 1)[1])
+def _cloud_basic(token: str) -> str:
+    return base64.b64encode(f"x-token-auth:{token}".encode()).decode()
 
 
-def bitbucket_git_session(settings: BitbucketSettings, repo: BitbucketRepo) -> GitSession:
+def token_forms(token: str) -> Tuple[str, ...]:
+    """Every form of a token that must never be shown."""
+    return (token, _cloud_basic(token))
+
+
+def bitbucket_git_session(settings: BitbucketSettings, project: str) -> GitSession:
     """Environment variables that give git the token for this repository only.
 
     GIT_CONFIG_COUNT/KEY/VALUE act like `git -c` without putting the value on the
@@ -1322,13 +1348,13 @@ def bitbucket_git_session(settings: BitbucketSettings, repo: BitbucketRepo) -> G
     env = (
         ("GIT_CONFIG_COUNT", "2"),
         ("GIT_CONFIG_KEY_0", f"http.{settings.url}/.extraHeader"),
-        ("GIT_CONFIG_VALUE_0", "Authorization: " + auth_header_value(settings, repo)),
+        ("GIT_CONFIG_VALUE_0", "Authorization: " + auth_header_value(settings, project)),
         ("GIT_CONFIG_KEY_1", "credential.helper"),
         ("GIT_CONFIG_VALUE_1", ""),
         ("GIT_ASKPASS", ""),
     )
     return GitSession(extra_env=env, timeout=settings.timeout,
-                      secrets=auth_secrets(settings, repo))
+                      secrets=token_forms(settings.token_for(project)))
 
 
 def check_git_version() -> None:
@@ -1338,6 +1364,135 @@ def check_git_version() -> None:
     if found < MIN_GIT_VERSION:
         need = ".".join(map(str, MIN_GIT_VERSION))
         raise ConfigError(f"Bitbucket mode needs git {need} or newer; found {out.strip()!r}.")
+
+
+# ---- project -> repository list (Bitbucket REST API) ------------------------
+
+class BitbucketApiError(Exception):
+    """The Bitbucket REST API could not list a project's repositories."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would send the token to another address."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise BitbucketApiError(f"Bitbucket answered with a redirect ({code}) to {newurl}; "
+                                "check BITBUCKET_URL.")
+
+
+def repo_list_url(settings: BitbucketSettings, project: str, page_start: int) -> str:
+    """One page of a project's repository list.
+    Server / Data Center: /rest/api/1.0/projects/<KEY>/repos (or /users/<name>/repos for
+    a "~name" personal project), paged with start/limit.
+    Cloud: api.bitbucket.org/2.0/repositories/<workspace>, paged with page numbers."""
+    size = REPO_LIST_PAGE_SIZE
+    if settings.is_cloud:
+        workspace = urllib.parse.quote(project, safe="")
+        return (f"https://api.bitbucket.org/2.0/repositories/{workspace}"
+                f"?pagelen={size}&page={page_start}")
+    if project.startswith("~"):
+        owner = "users/" + urllib.parse.quote(project[1:], safe="")
+    else:
+        owner = "projects/" + urllib.parse.quote(project, safe="")
+    return f"{settings.url}/rest/api/1.0/{owner}/repos?start={page_start}&limit={size}"
+
+
+def http_get_json(url: str, authorization: str, timeout: Optional[float]) -> dict:
+    """GET a JSON document with the token in the Authorization header only."""
+    request = urllib.request.Request(url, headers={"Authorization": authorization,
+                                                   "Accept": "application/json"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise BitbucketApiError(f"HTTP {exc.code} {exc.reason} from {url}"
+                                f"{_api_error_message(exc)}") from None
+    except (urllib.error.URLError, OSError) as exc:
+        raise BitbucketApiError(f"Could not reach {url}: {getattr(exc, 'reason', exc)}") from None
+    except ValueError:
+        raise BitbucketApiError(f"The answer from {url} is not JSON.") from None
+
+
+def _api_error_message(exc: urllib.error.HTTPError) -> str:
+    """Bitbucket's own explanation, e.g. "Project PAY does not exist." (if any)."""
+    try:
+        data = json.loads(exc.read().decode("utf-8"))
+    except (ValueError, OSError):
+        return ""
+    messages = [e.get("message", "") for e in data.get("errors", []) if isinstance(e, dict)]
+    if isinstance(data.get("error"), dict):
+        messages.append(data["error"].get("message", ""))
+    text = " ".join(m for m in messages if m)
+    return f": {text}" if text else ""
+
+
+def list_project_repos(settings: BitbucketSettings, project: str) -> List[BitbucketRepo]:
+    """Every repository of a project, sorted by name. Raises BitbucketApiError."""
+    authorization = f"Bearer {settings.token_for(project)}"
+    repos: List[BitbucketRepo] = []
+    page_start = 1 if settings.is_cloud else 0
+    for _ in range(REPO_LIST_MAX_PAGES):
+        data = http_get_json(repo_list_url(settings, project, page_start), authorization,
+                             settings.timeout)
+        for value in data.get("values", []):
+            repos.append(_repo_from_api(settings, project, value))
+        if settings.is_cloud:
+            if not data.get("next"):
+                break
+            page_start += 1
+        else:
+            if data.get("isLastPage", True):
+                break
+            next_start = data.get("nextPageStart")
+            if not isinstance(next_start, int) or next_start <= page_start:
+                raise BitbucketApiError("The repository list has a broken page number.")
+            page_start = next_start
+    else:
+        raise BitbucketApiError(f"The repository list has more than {REPO_LIST_MAX_PAGES} pages.")
+    return sorted(repos, key=lambda r: _sort_key(r.slug))
+
+
+def _repo_from_api(settings: BitbucketSettings, project: str, value: dict) -> BitbucketRepo:
+    slug = value.get("slug") if isinstance(value, dict) else None
+    if not isinstance(slug, str) or not _REPO_SLUG_RE.match(slug):
+        raise BitbucketApiError(f"The repository list contains an unexpected name: {slug!r}")
+    key = project
+    if not settings.is_cloud:
+        key = (value.get("project") or {}).get("key") or project   # the server's spelling
+    return BitbucketRepo(key, slug)
+
+
+def resolve_repo_entries(settings: BitbucketSettings, log: Callable[[str], None]
+                         ) -> Tuple[List[BitbucketRepo], List[RepoReport]]:
+    """Turn PROJECT_REPOS into the repositories to process, in PROJECT_REPOS order.
+
+    A "PROJECT" entry is replaced by every repository of the project. A repository that
+    appears more than once (for example "PAY" and "PAY/api") is kept once. A project
+    whose list can't be read becomes an error entry on the page."""
+    repos: List[BitbucketRepo] = []
+    failed: List[RepoReport] = []
+    seen = set()
+    for entry in settings.entries:
+        if entry.slug:
+            candidates = [BitbucketRepo(entry.project, entry.slug)]
+        else:
+            try:
+                candidates = list_project_repos(settings, entry.project)
+            except BitbucketApiError as exc:
+                rep = RepoReport(name=entry.project, path=settings.url)
+                rep.reason = redact(f"Could not list the repositories of project "
+                                    f"`{entry.project}` on Bitbucket, so none of them is "
+                                    f"shown.\n{exc}", settings.all_secrets())
+                failed.append(rep)
+                continue
+            log(f"Project {entry.project}: {len(candidates)} repositories")
+        for repo in candidates:
+            if repo.name.casefold() in seen:
+                log(f"  [{repo.name}] listed more than once; processed once")
+                continue
+            seen.add(repo.name.casefold())
+            repos.append(repo)
+    return repos, failed
 
 
 # ---- git steps --------------------------------------------------------------
@@ -1469,7 +1624,7 @@ class BranchListing:
 
 def list_bitbucket_branches(cfg: Config, settings: BitbucketSettings,
                             repo: BitbucketRepo) -> BranchListing:
-    session = bitbucket_git_session(settings, repo)
+    session = bitbucket_git_session(settings, repo.project)
     with git_session(session):
         try:
             refs = list_remote_heads(settings.work_root, settings.clone_url(repo), cfg.remote_name)
@@ -1487,7 +1642,7 @@ def process_bitbucket_repo(cfg: Config, settings: BitbucketSettings, repo: Bitbu
         rep.reason = ("Could not list the branches on Bitbucket, so no data is shown for "
                       f"this repository.\n{listing.error}")
         return rep
-    session = bitbucket_git_session(settings, repo)
+    session = bitbucket_git_session(settings, repo.project)
     with git_session(session), record_repo_errors(rep):
         if apply_branch_selection(cfg, rep, listing.refs, log):
             _fetch_and_analyse(cfg, settings, repo, rep, log)
@@ -1544,15 +1699,16 @@ def thread_safe_log(log: Callable[[str], None], secrets: Sequence[str]) -> Calla
 
 def collect_bitbucket_reports(cfg: Config, settings: BitbucketSettings,
                               log: Callable[[str], None]) -> List[RepoReport]:
-    """Bitbucket mode: process every PROJECT_REPOS entry. Results keep PROJECT_REPOS order
-    (the pages sort repositories by name anyway)."""
+    """Bitbucket mode: process every repository PROJECT_REPOS names. Results keep
+    PROJECT_REPOS order (the pages sort repositories by name anyway)."""
     log = thread_safe_log(log, settings.all_secrets())
     check_git_version()
     clean_work_root(settings.work_root, log)
 
-    log(f"Listing branches of {len(settings.repos)} repositories on {settings.url} ...")
+    repos, failed = resolve_repo_entries(settings, log)
+    log(f"Listing branches of {len(repos)} repositories on {settings.url} ...")
     listings = run_in_parallel(lambda repo: list_bitbucket_branches(cfg, settings, repo),
-                               settings.repos, BRANCH_LIST_WORKERS)
+                               repos, BRANCH_LIST_WORKERS)
 
     def process(item: Tuple[BitbucketRepo, BranchListing]) -> RepoReport:
         repo, listing = item
@@ -1562,7 +1718,7 @@ def collect_bitbucket_reports(cfg: Config, settings: BitbucketSettings,
         return rep
 
     log(f"Fetching up to {settings.parallel} repositories at a time into {settings.work_root}")
-    return run_in_parallel(process, list(zip(settings.repos, listings)), settings.parallel)
+    return failed + run_in_parallel(process, list(zip(repos, listings)), settings.parallel)
 
 
 # --------------------------------------------------------------------------

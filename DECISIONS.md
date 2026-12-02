@@ -100,3 +100,21 @@
       - git steps: `list_remote_heads`, `init_temp_repo`, `fetch_branches`;
       - folders: `create_work_folder`, `remove_work_folder`, `clean_work_root`, `temporary_work_folder`;
       - running: `process_bitbucket_repo`, `collect_bitbucket_reports`, `run_in_parallel`.
+28. **Whole projects in PROJECT_REPOS.**
+    - **Two kinds of entry.** An entry can be `"PROJECT"` (every repository in that project) or `"PROJECT/repo"` (one repository), and the two can be mixed, for example `["PAY", "CORE/web"]`. A personal project is written `"~user"`.
+    - **Where the list comes from.**
+      - On Bitbucket Server / Data Center, a project's repositories come from `GET <BITBUCKET_URL>/rest/api/1.0/projects/<KEY>/repos`, or `/users/<name>/repos` for `~user`. The script reads it 100 repositories per page and follows `nextPageStart` until `isLastPage`.
+      - On Bitbucket Cloud it uses `https://api.bitbucket.org/2.0/repositories/<workspace>`.
+      - The request carries the same token, as `Authorization: Bearer <token>`. With one token per project, it uses that project's token.
+      - Redirects are never followed, so the token can't be sent to another address.
+      - The list is sorted by repository name, and the project key is spelled the way the server returns it.
+    - **Duplicates.** A repository named more than once, for example by both `"PAY"` and `"PAY/api"`, is processed once, where it first appears. Matching ignores case. The log says when this happens. Listing exactly the same entry twice is still a configuration error.
+    - **Errors.**
+      - If a project's list can't be read (unknown project, wrong token, server unreachable), the project appears as one red error entry named after it. The entry shows the HTTP status and Bitbucket's own message, for example "Project NOPE does not exist.", with the token masked. The other entries continue.
+      - An empty project only adds a log line ("Project X: 0 repositories").
+      - A broken page number or an unexpected repository name in the answer is also an error, so the script can't loop forever or build an unsafe clone URL.
+    - **Code layout.**
+      - entries: `parse_repo_entry` → `RepoEntry`;
+      - REST API: `repo_list_url`, `http_get_json`, `list_project_repos`;
+      - combining the entries: `resolve_repo_entries`, called by `collect_bitbucket_reports` before the branch listing.
+    - **Tests.** The local Bitbucket stand-in now also serves the REST list in 2-repository pages, so paging is always exercised. 104 tests pass.
