@@ -118,3 +118,24 @@
       - REST API: `repo_list_url`, `http_get_json`, `list_project_repos`;
       - combining the entries: `resolve_repo_entries`, called by `collect_bitbucket_reports` before the branch listing.
     - **Tests.** The local Bitbucket stand-in now also serves the REST list in 2-repository pages, so paging is always exercised. 104 tests pass.
+29. **Excel workbook (`EXCEL_OUTPUT_FILE = "review.xlsx"`; set it to `None` to skip it).**
+    - **How it's written.** The file is written with the Python standard library (zipfile and XML), like the rest of the script, so nothing extra needs to be installed. It works in local mode and in Bitbucket mode.
+    - **First tab, "Summary".** The columns are Project / Repo Name, Base Branch, Target Branch, File and Status.
+      - There is one row for each changed file, so the File column can be filtered and sorted. The repository and branches repeat on every row.
+      - Each file name is a link to that file's first row on its repository's tab. Status shows the file's commit count.
+      - An Error or No change repository gets one row, with the reason in Status.
+    - **One tab per repository with changes**, named `<Country>_<Version> - <repo>`, for example `SG_19.18.0 - PAY_api`.
+      - The target branch is the same for every repository, so its country and version stand for "Branch". `/` isn't allowed in a tab name and becomes `_`.
+      - Row 1 shows the full repository name and `base → target`.
+      - The columns are: Filename, Number of commits, Number of users, Code diff, Type of modification, Commit message, Timestamp, User (`name <email>`) and Commit id.
+      - Each commit that changed a file has its own row. The commit and user counts and the code diff sit on the file's first row, and the file name repeats on every row so filters work.
+      - Type of modification is Added, Modified, Deleted, or `Renamed from old/path (87%)`.
+      - Merge commits without file changes have a row "(commit with no file changes)".
+      - Repositories with no changes get no tab, because there is nothing to list.
+    - **Excel limits.**
+      - **Tab names.** A tab name can have at most 31 characters and none of `[ ] : * ? / \`, and must be unique ignoring case. Characters that aren't allowed become `_`. A long name is shortened, and a ` ~2`, ` ~3` suffix keeps it unique.
+      - **Cell size.** A cell holds at most 32,767 characters. A longer code diff is split at line ends into parts of about 32,000 characters. The parts go into the next rows of the same file, each starting with `[part n of m]`. Nothing is cut: joining the parts gives the whole diff.
+      - **Control characters.** Characters XML can't store (control characters other than tab and line break) are written in Excel's `_xHHHH_` form, which Excel shows as the original character.
+      - **Timestamps** stay as git's ISO text with the time zone, for example `2024-03-05T10:05:00+08:00`. They sort correctly as text.
+    - **Layout.** On every tab the header row is bold and frozen, filters are turned on, long text wraps, and the code diff uses Consolas. Printing is landscape, fitted to the page width.
+    - **Checked.** The tests read the workbook back with the standard library and compare every row with the report. They also check that every Summary link lands on the right row and that a 100,000-character diff splits and rejoins exactly. The sample (`sample-review.xlsx`, from the test repositories plus one generated 1,200-line file) opens in openpyxl and LibreOffice.

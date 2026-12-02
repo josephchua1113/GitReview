@@ -27,6 +27,7 @@ OUTPUT_FILE       = "index.html"            # generated HTML page
 BITBUCKET_BASE_URL = None                   # Bitbucket web address for links, e.g. "https://bitbucket.mycompany.com"
 FALLBACK_BASE_BRANCH = "master"             # base used when no lower release/hotfix exists (None = no fallback)
 STATS_OUTPUT_FILE = "stats.html"            # separate per-file statistics page (None = don't create it)
+EXCEL_OUTPUT_FILE = "review.xlsx"           # the same data as an Excel workbook (None = don't create it)
 DIFF_URL_TEMPLATE = None                    # only needed for self-hosted / unrecognised git hosts
 
 # ----- Bitbucket mode (used when PROJECT_REPOS is not empty; REPOS_FOLDER is then ignored) -----
@@ -60,6 +61,12 @@ FETCH_TIMEOUT   = 600                       # seconds before one git command is 
 #   Include the context path if your server has one: "https://host/bitbucket".
 #   Leave it as None to detect the platform from the remote URL instead.
 #   It can't be combined with DIFF_URL_TEMPLATE.
+#
+# EXCEL_OUTPUT_FILE: an .xlsx workbook with the same data. First tab "Summary": every
+#   repository with its base and target branch and changed files. Then one tab per
+#   repository with changes ("<Country>_<Version> - <repo>"): per file the number of
+#   commits and users, the code diff, and each commit's type of change, message,
+#   timestamp and user. Diffs longer than one Excel cell continue in the next rows.
 #
 # FALLBACK_BASE_BRANCH: when the target branch exists but no release/ or hotfix/
 #   branch of the same country has a lower version, compare against
@@ -105,6 +112,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 
@@ -182,6 +190,7 @@ class Config:
     fallback_base_branch: Optional[str] = None
     stats_output_file: Optional[str] = None
     bitbucket_url: Optional[str] = None       # set in Bitbucket mode (repositories fetched from here)
+    excel_output_file: Optional[str] = None
 
     @property
     def source(self) -> Tuple[str, str]:
@@ -193,7 +202,8 @@ class Config:
 
 def load_config(repos_folder, target_branch, remote_name, output_file,
                 diff_url_template, bitbucket_base_url=None, fallback_base_branch=None,
-                stats_output_file=None, *, repos_folder_required=True) -> Config:
+                stats_output_file=None, *, repos_folder_required=True,
+                excel_output_file=None) -> Config:
     """Validate all inputs. Raises ConfigError with a clear message."""
     if not isinstance(target_branch, str) or parse_branch_name(target_branch) is None:
         raise ConfigError(
@@ -226,9 +236,15 @@ def load_config(repos_folder, target_branch, remote_name, output_file,
         raise ConfigError("STATS_OUTPUT_FILE must be None or a non-empty path.")
     if stats_output_file and os.path.abspath(stats_output_file) == os.path.abspath(output_file):
         raise ConfigError("STATS_OUTPUT_FILE must be a different file from OUTPUT_FILE.")
+    if excel_output_file is not None:
+        if not isinstance(excel_output_file, str) or not excel_output_file.lower().endswith(".xlsx"):
+            raise ConfigError("EXCEL_OUTPUT_FILE must be None or a file name ending in .xlsx.")
+        if os.path.abspath(excel_output_file) in {os.path.abspath(f) for f in (output_file, stats_output_file) if f}:
+            raise ConfigError("EXCEL_OUTPUT_FILE must be a different file from the HTML pages.")
     folder = os.path.abspath(repos_folder) if repos_folder_required else ""
     return Config(folder, parse_branch_name(target_branch),
-                  remote_name, output_file, template, bb, fallback_base_branch, stats_output_file)
+                  remote_name, output_file, template, bb, fallback_base_branch, stats_output_file,
+                  excel_output_file=excel_output_file)
 
 
 def _validate_bitbucket_base_url(url) -> Optional[str]:
@@ -1245,7 +1261,8 @@ class BitbucketSettings:
 def parse_repo_entry(entry) -> RepoEntry:
     """"PAY" -> RepoEntry("PAY") (whole project); "PAY/api" -> RepoEntry("PAY", "api")."""
     usage = ("must be 'PROJECT' or 'PROJECT/repo', for example 'PAY' or 'PAY/api-service', "
-             "using letters, digits, '.', '_' and '-' only.")
+             "using letters, digits, '.', '_' and '-' only. Use the project key shown in "
+             "the Bitbucket address (/projects/<KEY>), not the project's display name.")
     if not isinstance(entry, str) or entry.strip().count("/") > 1:
         raise ConfigError(f"PROJECT_REPOS entry {entry!r} {usage}")
     project, _, slug = entry.strip().partition("/")
@@ -1277,7 +1294,11 @@ def load_bitbucket_settings(url, token, base_dir, project_repos, parallel=3,
                           "Put the token in BITBUCKET_TOKEN.")
     url = url.strip().rstrip("/")
 
-    if not isinstance(project_repos, (list, tuple)) or not project_repos:
+    if isinstance(project_repos, str):
+        # PROJECT_REPOS = "PAY" or ("PAY") (no comma, so Python makes it a string, not a
+        # list): accept it, and also "PAY, CORE/web"
+        project_repos = [e for e in project_repos.split(",") if e.strip()]
+    if not isinstance(project_repos, (list, tuple, set)) or not project_repos:
         raise ConfigError("PROJECT_REPOS must be a list such as ['PAY', 'CORE/web'].")
     entries = tuple(parse_repo_entry(e) for e in project_repos)
     seen = set()
@@ -1753,13 +1774,15 @@ class Report:
     skipped: List[str]
     html: str
     stats_html: Optional[str] = None
+    excel_sheets: Optional[List["Sheet"]] = None      # what was written to EXCEL_OUTPUT_FILE
 
 
 def generate_report(repos_folder, target_branch, remote_name, output_file, diff_url_template,
                     bitbucket_base_url=None, fallback_base_branch=None, stats_output_file=None, *,
                     log: Callable[[str], None] = print,
                     now: Optional[_dt.datetime] = None,
-                    bitbucket: Optional["BitbucketSettings"] = None) -> Report:
+                    bitbucket: Optional["BitbucketSettings"] = None,
+                    excel_output_file: Optional[str] = None) -> Report:
     """Build the review page. Raises ConfigError for invalid inputs, before any git call.
 
     With `bitbucket` (Bitbucket mode) the repositories are fetched one by one from
@@ -1767,7 +1790,8 @@ def generate_report(repos_folder, target_branch, remote_name, output_file, diff_
     repository found under repos_folder is used (local mode)."""
     cfg = load_config(repos_folder, target_branch, remote_name, output_file, diff_url_template,
                       bitbucket_base_url, fallback_base_branch, stats_output_file,
-                      repos_folder_required=bitbucket is None)
+                      repos_folder_required=bitbucket is None,
+                      excel_output_file=excel_output_file)
     if bitbucket is not None:
         cfg = dataclasses.replace(cfg, bitbucket_url=bitbucket.url)
     generated = (now or _dt.datetime.now().astimezone()).isoformat(timespec="seconds")
@@ -1789,7 +1813,11 @@ def generate_report(repos_folder, target_branch, remote_name, output_file, diff_
         with open(cfg.stats_output_file, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(stats)
         log(f"Wrote {os.path.abspath(cfg.stats_output_file)}")
-    return Report(cfg, generated, reports, skipped, page, stats)
+    sheets = None
+    if cfg.excel_output_file:
+        sheets = write_excel_report(cfg, reports, cfg.excel_output_file)
+        log(f"Wrote {os.path.abspath(cfg.excel_output_file)}")
+    return Report(cfg, generated, reports, skipped, page, stats, sheets)
 
 
 # --------------------------------------------------------------------------
@@ -2890,6 +2918,371 @@ STATS_JS = r"""
 
 
 
+# --------------------------------------------------------------------------
+# Excel workbook (EXCEL_OUTPUT_FILE)
+# --------------------------------------------------------------------------
+#
+# The same data as the two pages, as an .xlsx file written with the standard library
+# (zipfile + XML, no openpyxl needed):
+#   - "Summary" tab: one row per changed file of every repository (repository, base
+#     branch, target branch, file, status). Error and No change repositories get one
+#     row with the reason. Each file links to its row on the repository's tab.
+#   - one tab per repository with changes, named "<Country>_<Version> - <repo>":
+#     one row per commit of each file (file, number of commits, number of users,
+#     code diff, type of modification, commit message, timestamp, user, commit id).
+# Excel limits and how they are handled:
+#   - Tab names: at most 31 characters, none of  [ ] : * ? / \  , unique ignoring
+#     case. Characters that aren't allowed become "_", long repository names are
+#     shortened and a "~2", "~3" suffix keeps names unique. Row 1 of each tab shows
+#     the full repository and branch names.
+#   - A cell holds at most 32,767 characters. A longer code diff is split at line
+#     ends into parts that continue in the next rows of the same file, each starting
+#     with "[part 2 of 3]". Nothing is cut.
+#   - Characters XML can't store (control characters other than tab and line break)
+#     are written as Excel's _xHHHH_ escape, which Excel shows as the original.
+
+EXCEL_SUMMARY_SHEET = "Summary"
+EXCEL_SHEET_NAME_MAX = 31
+EXCEL_CELL_MAX = 32767
+EXCEL_DIFF_PART_MAX = 32000            # room for the "[part n of m]" line
+_EXCEL_BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
+_XML_BAD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
+_EXCEL_ESCAPE_LOOKALIKE = re.compile(r"_(x[0-9A-Fa-f]{4}_)")
+
+# cell styles (index into cellXfs in EXCEL_STYLES_XML)
+XL_TEXT, XL_HEADER, XL_WRAP, XL_CODE, XL_LINK, XL_NUMBER, XL_TITLE = range(7)
+
+EXCEL_STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<fonts count="5">
+<font><sz val="11"/><name val="Calibri"/></font>
+<font><b/><sz val="11"/><name val="Calibri"/></font>
+<font><sz val="10"/><name val="Consolas"/></font>
+<font><u/><sz val="11"/><color rgb="FF0563C1"/><name val="Calibri"/></font>
+<font><b/><sz val="13"/><name val="Calibri"/></font>
+</fonts>
+<fills count="3">
+<fill><patternFill patternType="none"/></fill>
+<fill><patternFill patternType="gray125"/></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FFDDE5F0"/><bgColor indexed="64"/></patternFill></fill>
+</fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="7">
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top"/></xf>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top"/></xf>
+<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf>
+<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+</cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>
+"""
+
+
+@dataclasses.dataclass
+class Sheet:
+    """One worksheet: rows of (value, style) cells, plus layout settings."""
+    name: str
+    column_widths: List[float]
+    rows: List[List[Tuple[object, int]]] = dataclasses.field(default_factory=list)
+    links: List[Tuple[str, str]] = dataclasses.field(default_factory=list)   # (cell, target)
+    header_row: int = 1                       # filter and frozen panes start below it
+
+    def add_row(self, cells: Sequence[Tuple[object, int]]) -> int:
+        """Append a row; returns its 1-based row number."""
+        self.rows.append(list(cells))
+        return len(self.rows)
+
+
+# ---- names and text -------------------------------------------------------
+
+def excel_sheet_name(wanted: str, used: set) -> str:
+    """A valid, unique tab name based on `wanted` (adds the result to `used`)."""
+    name = _EXCEL_BAD_SHEET_CHARS.sub("_", wanted).strip().strip("'") or "Sheet"
+    name = name[:EXCEL_SHEET_NAME_MAX].rstrip()
+    n = 1
+    candidate = name
+    while candidate.casefold() in used or candidate.casefold() == "history":
+        n += 1
+        suffix = f" ~{n}"
+        candidate = name[:EXCEL_SHEET_NAME_MAX - len(suffix)].rstrip() + suffix
+    used.add(candidate.casefold())
+    return candidate
+
+
+def repo_sheet_title(cfg: Config, repo_name: str) -> str:
+    """"<Country>_<Version> - <repo>", e.g. "SG_19.18.0 - PAY/api" (before cleaning)."""
+    return f"{cfg.target.country}_{cfg.target.version} - {repo_name}"
+
+
+def excel_text(value: str) -> str:
+    """Text as stored in the XML: characters XML can't hold become _xHHHH_, and text
+    that already looks like such an escape is protected so Excel shows it as typed."""
+    value = _EXCEL_ESCAPE_LOOKALIKE.sub(r"_x005F_\1", value)
+    value = _XML_BAD_CHARS.sub(lambda m: f"_x{ord(m.group()):04X}_", value)
+    return html.escape(value, quote=False)
+
+
+def split_for_cells(text: str, limit: int = EXCEL_DIFF_PART_MAX) -> List[str]:
+    """Split text at line ends into parts of at most `limit` characters (a single
+    longer line is split inside the line). Parts after the first, and the first when
+    there is more than one, start with "[part n of m]"."""
+    if len(text) <= EXCEL_CELL_MAX:
+        return [text]
+    parts: List[str] = []
+    current = ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if len(current) + len(line) > limit:
+            parts.append(current)
+            current = ""
+        current += line
+    if current:
+        parts.append(current)
+    return [f"[part {i} of {len(parts)}]\n{p}" for i, p in enumerate(parts, 1)]
+
+
+def excel_diff_text(r: RepoReport, path: str) -> str:
+    """The code diff of one file, the same lines as the review page's diff column."""
+    diff, error = r.diffs.get(path, ("", ""))
+    if error:
+        return error
+    return "\n".join(line for _, line in diff_code_lines(diff))
+
+
+def modification_type(ch: FileChange) -> str:
+    """"Added", "Modified", "Deleted", or "Renamed from old/path (87%)"."""
+    label = STATUS_NAMES.get(ch.status, ch.status)
+    if ch.old_path is not None:
+        score = f" ({int(ch.score)}%)" if ch.score else ""
+        return f"{label} from {ch.old_path}{score}"
+    return label
+
+
+def _user(c: Commit) -> str:
+    return f"{c.author_name} <{c.author_email}>" if c.author_email else c.author_name
+
+
+def _col_letters(col: int) -> str:
+    """1 -> "A", 27 -> "AA"."""
+    letters = ""
+    while col:
+        col, rem = divmod(col - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _cell_ref(col: int, row: int) -> str:
+    """(1, 1) -> "A1"."""
+    return f"{_col_letters(col)}{row}"
+
+
+def _quoted_sheet(sheet: str) -> str:
+    return "'" + sheet.replace("'", "''") + "'"
+
+
+def _sheet_link(sheet: str, row: int) -> str:
+    return f"{_quoted_sheet(sheet)}!A{row}"
+
+
+def _filter_range(sheet: Sheet) -> Tuple[int, int]:
+    """(last column, last row) of the filtered table."""
+    return len(sheet.column_widths), max(len(sheet.rows), sheet.header_row)
+
+
+# ---- the tabs ---------------------------------------------------------------
+
+REPO_SHEET_COLUMNS = [("Filename", 45), ("Number of commits", 11), ("Number of users", 11),
+                      ("Code diff", 90), ("Type of modification", 22), ("Commit message", 50),
+                      ("Timestamp", 26), ("User", 30), ("Commit id", 14)]
+SUMMARY_COLUMNS = [("Project / Repo Name", 32), ("Base Branch", 30), ("Target Branch", 30),
+                   ("File", 60), ("Status", 60)]
+
+
+def build_repo_sheet(cfg: Config, r: RepoReport, sheet_name: str) -> Tuple[Sheet, Dict[str, int]]:
+    """The tab of one repository with changes. Returns it and each file's first row."""
+    sheet = Sheet(sheet_name, [w for _, w in REPO_SHEET_COLUMNS], header_row=3)
+    sheet.add_row([(f"{r.name}:  {r.base_branch}  →  {r.target_branch}", XL_TITLE)])
+    sheet.add_row([])
+    sheet.add_row([(title, XL_HEADER) for title, _ in REPO_SHEET_COLUMNS])
+    first_rows: Dict[str, int] = {}
+    stats = {fs.path: fs for fs in file_stats(r)}
+    for path, entries in r.files:
+        fs = stats[path]
+        diff_parts = split_for_cells(excel_diff_text(r, path))
+        for i in range(max(len(entries), len(diff_parts))):
+            cells: List[Tuple[object, int]] = [(path, XL_WRAP)]
+            if i == 0:
+                cells += [(len(fs.commits), XL_NUMBER), (len(fs.users), XL_NUMBER)]
+            else:
+                cells += [(None, XL_TEXT), (None, XL_TEXT)]
+            cells.append((diff_parts[i] if i < len(diff_parts) else None, XL_CODE))
+            if i < len(entries):
+                c, ch = entries[i]
+                cells += [(modification_type(ch), XL_WRAP), (c.message, XL_WRAP),
+                          (c.author_date, XL_TEXT), (_user(c), XL_WRAP), (c.hash[:12], XL_TEXT)]
+            row = sheet.add_row(cells)
+            first_rows.setdefault(path, row)
+    for c in r.no_file_commits:
+        sheet.add_row([("(commit with no file changes)", XL_WRAP), (None, XL_TEXT), (None, XL_TEXT),
+                       (None, XL_TEXT), (None, XL_TEXT), (c.message, XL_WRAP),
+                       (c.author_date, XL_TEXT), (_user(c), XL_WRAP), (c.hash[:12], XL_TEXT)])
+    return sheet, first_rows
+
+
+def build_summary_sheet(cfg: Config, reports: Sequence[RepoReport],
+                        locations: Dict[str, Tuple[str, Dict[str, int]]]) -> Sheet:
+    """The first tab: every repository and its changed files, linked to their rows."""
+    sheet = Sheet(EXCEL_SUMMARY_SHEET, [w for _, w in SUMMARY_COLUMNS])
+    sheet.add_row([(title, XL_HEADER) for title, _ in SUMMARY_COLUMNS])
+    for r in sorted(reports, key=lambda r: _sort_key(r.name)):
+        base, target = r.base_branch or "", r.target_branch or ""
+        if r.state != STATE_CHANGES:
+            label = "Error" if r.state == STATE_ERROR else "No change"
+            sheet.add_row([(r.name, XL_WRAP), (base, XL_TEXT), (target, XL_TEXT),
+                           (None, XL_TEXT), (f"{label}: {r.reason}", XL_WRAP)])
+            continue
+        repo_sheet, rows = locations[r.name]
+        for path, entries in r.files:
+            row = sheet.add_row([(r.name, XL_WRAP), (base, XL_TEXT), (target, XL_TEXT),
+                                 (path, XL_LINK), (f"{len(entries)} commit(s)", XL_TEXT)])
+            sheet.links.append((_cell_ref(4, row), _sheet_link(repo_sheet, rows[path])))
+    return sheet
+
+
+def build_workbook(cfg: Config, reports: Sequence[RepoReport]) -> List[Sheet]:
+    """Summary first, then one tab per repository with changes, in name order."""
+    used = {EXCEL_SUMMARY_SHEET.casefold()}
+    repo_sheets: List[Sheet] = []
+    locations: Dict[str, Tuple[str, Dict[str, int]]] = {}
+    for r in sorted(reports, key=lambda r: _sort_key(r.name)):
+        if r.state != STATE_CHANGES:
+            continue
+        name = excel_sheet_name(repo_sheet_title(cfg, r.name), used)
+        sheet, first_rows = build_repo_sheet(cfg, r, name)
+        repo_sheets.append(sheet)
+        locations[r.name] = (name, first_rows)
+    return [build_summary_sheet(cfg, reports, locations)] + repo_sheets
+
+
+# ---- writing the .xlsx file -------------------------------------------------
+
+def _cell_xml(col: int, row: int, value, style: int) -> str:
+    ref = _cell_ref(col, row)
+    if value is None:
+        return f'<c r="{ref}" s="{style}"/>'
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f'<c r="{ref}" s="{style}"><v>{value}</v></c>'
+    text = str(value)
+    if len(text) > EXCEL_CELL_MAX:                 # never expected: diffs are split first
+        raise ValueError(f"cell {ref} has {len(text)} characters (Excel allows {EXCEL_CELL_MAX})")
+    return (f'<c r="{ref}" s="{style}" t="inlineStr"><is><t xml:space="preserve">'
+            f"{excel_text(text)}</t></is></c>")
+
+
+def sheet_xml(sheet: Sheet) -> str:
+    cols, last_row = _filter_range(sheet)
+    out = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+           '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+           'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+           '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>',
+           f'<dimension ref="A1:{_cell_ref(cols, last_row)}"/>',
+           '<sheetViews><sheetView workbookViewId="0">'
+           f'<pane ySplit="{sheet.header_row}" topLeftCell="A{sheet.header_row + 1}" '
+           'activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>',
+           '<sheetFormatPr defaultRowHeight="15"/><cols>']
+    for i, width in enumerate(sheet.column_widths, 1):
+        out.append(f'<col min="{i}" max="{i}" width="{width}" customWidth="1"/>')
+    out.append("</cols><sheetData>")
+    for row_no, cells in enumerate(sheet.rows, 1):
+        out.append(f'<row r="{row_no}">')
+        out.extend(_cell_xml(col, row_no, value, style)
+                   for col, (value, style) in enumerate(cells, 1))
+        out.append("</row>")
+    out.append("</sheetData>")
+    out.append(f'<autoFilter ref="{_cell_ref(1, sheet.header_row)}:{_cell_ref(cols, last_row)}"/>')
+    if sheet.links:
+        out.append("<hyperlinks>")
+        out.extend(f'<hyperlink ref="{ref}" location="{html.escape(target)}" display="Go to file"/>'
+                   for ref, target in sheet.links)
+        out.append("</hyperlinks>")
+    # print: landscape, all columns on one page width
+    out.append('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>'
+               '<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
+    out.append("</worksheet>")
+    return "".join(out)
+
+
+def workbook_files(sheets: Sequence[Sheet]) -> Dict[str, str]:
+    """Every file inside the .xlsx zip, by path."""
+    n = len(sheets)
+    sheet_entries = "".join(
+        f'<sheet name="{html.escape(s.name)}" sheetId="{i}" r:id="rId{i}"/>'
+        for i, s in enumerate(sheets, 1))
+    filters = ""
+    for i, s in enumerate(sheets):
+        last_col, last_row = _filter_range(s)
+        area = f"{_quoted_sheet(s.name)}!$A${s.header_row}:${_col_letters(last_col)}${last_row}"
+        filters += (f'<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">'
+                    f"{html.escape(area)}</definedName>")
+    files = {
+        "[Content_Types].xml":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/'
+                      'vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                      for i in range(1, n + 1))
+            + "</Types>",
+        "_rels/.rels":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+            'relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f"<bookViews><workbookView/></bookViews><sheets>{sheet_entries}</sheets>"
+            f"<definedNames>{filters}</definedNames></workbook>",
+        "xl/_rels/workbook.xml.rels":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/'
+                      f'officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>'
+                      for i in range(1, n + 1))
+            + f'<Relationship Id="rId{n + 1}" Type="http://schemas.openxmlformats.org/'
+              'officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+        "xl/styles.xml": EXCEL_STYLES_XML,
+    }
+    for i, s in enumerate(sheets, 1):
+        files[f"xl/worksheets/sheet{i}.xml"] = sheet_xml(s)
+    return files
+
+
+def write_xlsx(path: str, sheets: Sequence[Sheet]) -> None:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in workbook_files(sheets).items():
+            zf.writestr(name, content.encode("utf-8"))
+
+
+def write_excel_report(cfg: Config, reports: Sequence[RepoReport], path: str) -> List[Sheet]:
+    sheets = build_workbook(cfg, reports)
+    write_xlsx(path, sheets)
+    return sheets
+
+
 def main() -> int:
     try:
         bitbucket = None
@@ -2899,7 +3292,7 @@ def main() -> int:
                                                 FETCH_TIMEOUT)
         generate_report(REPOS_FOLDER, TARGET_BRANCH, REMOTE_NAME, OUTPUT_FILE, DIFF_URL_TEMPLATE,
                         BITBUCKET_BASE_URL, FALLBACK_BASE_BRANCH, STATS_OUTPUT_FILE,
-                        bitbucket=bitbucket)
+                        bitbucket=bitbucket, excel_output_file=EXCEL_OUTPUT_FILE)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2

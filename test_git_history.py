@@ -1938,6 +1938,9 @@ except KeyboardInterrupt:
         cloud = gh.load_bitbucket_settings(**{**ok, "url": "https://bitbucket.org"})
         self.assertEqual(cloud.clone_url(gh.BitbucketRepo("PAY", "api")), "https://bitbucket.org/PAY/api.git")
         self.assertTrue(gh.auth_header_value(cloud, "PAY").startswith("Basic "))
+        for single in ("PAY", ("PAY"), "PAY, CORE/web", ["PAY"], ("PAY",)):
+            one = gh.load_bitbucket_settings(**{**ok, "project_repos": single})
+            self.assertEqual(one.entries[0], gh.RepoEntry("PAY"))
         mixed = gh.load_bitbucket_settings(**{**ok, "project_repos": ["PAY", " CORE/web ", "~jo"]})
         self.assertEqual([(e.project, e.slug) for e in mixed.entries],
                          [("PAY", None), ("CORE", "web"), ("~jo", None)])
@@ -1945,7 +1948,7 @@ except KeyboardInterrupt:
             {"url": "https://user:pw@bb.example.com"}, {"url": "bb.example.com"},
             {"project_repos": []}, {"project_repos": [""]}, {"project_repos": ["A/b/c"]},
             {"project_repos": ["PAY/"]}, {"project_repos": ["/api"]}, {"project_repos": ["PAY", "pay"]},
-            {"project_repos": ["PAY/api", "pay/API"]}, {"project_repos": "PAY/api"},
+            {"project_repos": ["PAY/api", "pay/API"]}, {"project_repos": "  "}, {"project_repos": ["My Project"]},
             {"token": ""}, {"token": "a b"}, {"token": "a\nb"}, {"token": {"PAY": "x"}},
             {"token": None}, {"base_dir": ""},
         ]
@@ -1967,15 +1970,210 @@ except KeyboardInterrupt:
                                  BITBUCKET_TOKEN=TOKEN, BASE_DIR=self.base_dir, PARALLEL_REPOS=1,
                                  FETCH_FILTER="blob:none", FETCH_TIMEOUT=60, TARGET_BRANCH=TARGET,
                                  REPOS_FOLDER="/does/not/exist", OUTPUT_FILE=out,
-                                 STATS_OUTPUT_FILE=None, FALLBACK_BASE_BRANCH=None), \
+                                 STATS_OUTPUT_FILE=None, FALLBACK_BASE_BRANCH=None,
+                                 EXCEL_OUTPUT_FILE=os.path.join(self.base_dir, "r.xlsx")), \
              contextlib.redirect_stdout(io.StringIO()) as so:
             self.assertEqual(gh.main(), 0)
         self.assertIn("[SG/alpha] changes", so.getvalue())
+        book = read_xlsx(os.path.join(self.base_dir, "r.xlsx"))
+        self.assertEqual(list(book), ["Summary", "SG_19.18.0 - SG_alpha"])
+        self.assertEqual(book["Summary"]["rows"][1][0], "SG/alpha")
         self.assertNotIn(TOKEN, so.getvalue())
         with mock.patch.multiple(gh, PROJECT_REPOS=["A/b/c"], BITBUCKET_TOKEN=TOKEN), \
              contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(gh.main(), 2)
         self.assertIn("PROJECT_REPOS", err.getvalue())
+
+
+
+# --------------------------------------------------------------------------
+# Excel workbook
+# --------------------------------------------------------------------------
+
+import xml.etree.ElementTree as ET
+import zipfile
+
+XL_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+
+def _xl_unescape(text):
+    text = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text)
+    return text
+
+
+def read_xlsx(path):
+    """{sheet name: {"rows": [[value, ...]], "links": {cell: location}, "xml": str}}
+    read with the standard library only, so the tests don't need openpyxl."""
+    with zipfile.ZipFile(path) as zf:
+        self_check = zf.testzip()
+        assert self_check is None, self_check
+        wb = ET.fromstring(zf.read("xl/workbook.xml"))
+        names = [s.get("name") for s in wb.find("m:sheets", XL_NS)]
+        out = {}
+        for i, name in enumerate(names, 1):
+            raw = zf.read(f"xl/worksheets/sheet{i}.xml").decode("utf-8")
+            root = ET.fromstring(raw)
+            rows = []
+            for row in root.find("m:sheetData", XL_NS):
+                values = []
+                for c in row:
+                    col = re.match(r"[A-Z]+", c.get("r")).group()
+                    idx = 0
+                    for ch in col:
+                        idx = idx * 26 + ord(ch) - 64
+                    while len(values) < idx - 1:
+                        values.append(None)
+                    if c.get("t") == "inlineStr":
+                        values.append(_xl_unescape(c.find("m:is/m:t", XL_NS).text or ""))
+                    elif c.find("m:v", XL_NS) is not None:
+                        values.append(int(c.find("m:v", XL_NS).text))
+                    else:
+                        values.append(None)
+                rows.append(values)
+            links = {h.get("ref"): h.get("location")
+                     for h in root.iterfind("m:hyperlinks/m:hyperlink", XL_NS)}
+            out[name] = {"rows": rows, "links": links, "xml": raw}
+        return out
+
+
+class ExcelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = Fixture()
+        cls.out = tempfile.mkdtemp(prefix="ghxl-")
+        cls.xlsx = os.path.join(cls.out, "review.xlsx")
+        cls.report = gh.generate_report(cls.fx.repos, TARGET, "origin", os.path.join(cls.out, "index.html"),
+                                        None, None, "master", os.path.join(cls.out, "stats.html"),
+                                        log=lambda m: None, excel_output_file=cls.xlsx)
+        cls.book = read_xlsx(cls.xlsx)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fx.cleanup()
+        shutil.rmtree(cls.out, ignore_errors=True)
+
+    def test_tabs(self):
+        self.assertEqual(list(self.book), ["Summary", "SG_19.18.0 - alpha", "SG_19.18.0 - delta",
+                                           "SG_19.18.0 - eta", "SG_19.18.0 - iota"])
+        self.assertEqual([s.name for s in self.report.excel_sheets], list(self.book))
+
+    def test_summary_rows(self):
+        rows = self.book["Summary"]["rows"]
+        self.assertEqual(rows[0], ["Project / Repo Name", "Base Branch", "Target Branch", "File", "Status"])
+        by_repo = {}
+        for row in rows[1:]:
+            by_repo.setdefault(row[0], []).append(row)
+        self.assertEqual(sorted(by_repo), sorted(r.name for r in self.report.repos))
+        for r in self.report.repos:
+            got = by_repo[r.name]
+            if r.state == gh.STATE_CHANGES:
+                self.assertEqual([g[3] for g in got], [p for p, _ in r.files])
+                self.assertTrue(all(g[1] == r.base_branch and g[2] == r.target_branch for g in got))
+            else:
+                self.assertEqual(len(got), 1)
+                self.assertTrue(got[0][4].startswith("Error: " if r.state == gh.STATE_ERROR else "No change: "))
+                self.assertIn(r.reason.splitlines()[0], got[0][4])
+
+    def test_summary_links_go_to_the_file_row(self):
+        summary = self.book["Summary"]
+        self.assertEqual(len(summary["links"]), sum(len(r.files) for r in self.report.repos))
+        for ref, location in summary["links"].items():
+            row_no = int(re.sub(r"[A-Z]+", "", ref))
+            path = summary["rows"][row_no - 1][3]
+            sheet, cell = re.match(r"^'(.*)'!A(\d+)$", location).groups()
+            target_row = self.book[sheet]["rows"][int(cell) - 1]
+            self.assertEqual(target_row[0], path)
+            self.assertIsNotNone(target_row[1])           # the file's first row (has the counts)
+
+    def test_repo_tab_matches_report(self):
+        alpha = next(r for r in self.report.repos if r.name == "alpha")
+        rows = self.book["SG_19.18.0 - alpha"]["rows"]
+        self.assertIn("alpha:  origin/hotfix/SG_19.17.1  →  origin/release/SG_19.18.0", rows[0][0])
+        self.assertEqual(rows[2], [t for t, _ in gh.REPO_SHEET_COLUMNS])
+        data = rows[3:]
+        stats = {fs.path: fs for fs in gh.file_stats(alpha)}
+        expected = self.fx.expected["alpha"]
+        for path, entries in alpha.files:
+            file_rows = [r for r in data if r[0] == path]
+            self.assertEqual(len(file_rows), len(entries))
+            first = file_rows[0]
+            self.assertEqual(first[1:3], [len(stats[path].commits), len(stats[path].users)])
+            self.assertEqual(first[3], "\n".join(l for _, l in gh.diff_code_lines(alpha.diffs[path][0])))
+            for row, exp in zip(file_rows, expected[path]):
+                status, msg, date, sha, name, email, old = exp
+                self.assertEqual(row[5], msg)
+                self.assertEqual(row[6], date)
+                self.assertEqual(row[7], f"{name} <{email}>")
+                self.assertTrue(sha.startswith(row[8]))
+                if old:
+                    self.assertEqual(row[4], f"Renamed from {old} (100%)")
+                else:
+                    self.assertEqual(row[4], gh.STATUS_NAMES[status])
+        merge = [r for r in data if r[0] == "(commit with no file changes)"]
+        self.assertEqual([m[5] for m in merge], ["Merge branch 'side'"])
+
+    def test_frozen_header_filter_and_print_setup(self):
+        xml = self.book["SG_19.18.0 - alpha"]["xml"]
+        self.assertIn('<pane ySplit="3" topLeftCell="A4"', xml)
+        self.assertIn('<autoFilter ref="A3:I', xml)
+        self.assertIn('orientation="landscape"', xml)
+
+    def test_long_diff_is_split_and_complete(self):
+        text = "".join(f"+line {i} " + "x" * 90 + "\n" for i in range(1000))   # ~100,000 characters
+        parts = gh.split_for_cells(text)
+        self.assertGreater(len(parts), 3)
+        self.assertTrue(all(len(p) <= gh.EXCEL_CELL_MAX for p in parts))
+        rebuilt = "".join(p.split("\n", 1)[1] for p in parts)
+        self.assertEqual(rebuilt, text)
+        self.assertTrue(parts[1].startswith(f"[part 2 of {len(parts)}]\n"))
+        one_long_line = "y" * 70000
+        parts = gh.split_for_cells(one_long_line)
+        self.assertEqual("".join(p.split("\n", 1)[1] for p in parts), one_long_line)
+        self.assertEqual(gh.split_for_cells("short"), ["short"])
+
+    def test_long_diff_in_workbook(self):
+        r = gh.RepoReport(name="PAY/big", path="", state=gh.STATE_CHANGES)
+        c = gh.Commit("a" * 40, "Ann", "ann@example.com", "2024-01-01T00:00:00+00:00", "Big change",
+                      [gh.FileChange("M", "", "big.txt")])
+        r.commits, (r.files, r.no_file_commits) = [c], gh.group_by_file([c])
+        body = "".join(f"+{i} " + "z" * 100 + "\n" for i in range(1500))
+        r.diffs["big.txt"] = ("diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -0,0 +1,1500 @@\n" + body, "")
+        r.selection = gh.BranchSelection(target_ref="origin/" + TARGET, base_ref="origin/release/SG_1.0")
+        cfg = self.report.config
+        path = os.path.join(self.out, "big.xlsx")
+        gh.write_excel_report(cfg, [r], path)
+        rows = read_xlsx(path)["SG_19.18.0 - PAY_big"]["rows"][3:]
+        self.assertGreater(len(rows), 1)                  # more diff parts than commits
+        self.assertEqual(rows[0][5], "Big change")
+        self.assertTrue(all(row[0] == "big.txt" for row in rows))
+        diff = "".join(row[3].split("\n", 1)[1] for row in rows)
+        self.assertEqual(diff, gh.excel_diff_text(r, "big.txt"))
+
+    def test_sheet_names(self):
+        used = {"summary"}
+        a = gh.excel_sheet_name("SG_19.18.0 - PAY/api-service-with-a-long-name", used)
+        b = gh.excel_sheet_name("SG_19.18.0 - PAY/api-service-with-a-long-name-2", used)
+        c = gh.excel_sheet_name("Summary", used)
+        d = gh.excel_sheet_name("a[b]c:d*e?f\\g", used)
+        e = gh.excel_sheet_name("History", used)
+        for n in (a, b, c, d, e):
+            self.assertLessEqual(len(n), 31)
+            self.assertIsNone(re.search(r"[\[\]:*?/\\]", n))
+        self.assertEqual(a, "SG_19.18.0 - PAY_api-service-wi")
+        self.assertEqual(b, "SG_19.18.0 - PAY_api-service ~2")
+        self.assertEqual(c, "Summary ~2")
+        self.assertEqual(d, "a_b_c_d_e_f_g")
+        self.assertEqual(e, "History ~2")
+
+    def test_text_escaping(self):
+        self.assertEqual(gh.excel_text("a\x00b\x1bc\td\ne"), "a_x0000_b_x001B_c\td\ne")
+        self.assertEqual(gh.excel_text("_x0041_ & <x>"), "_x005F_x0041_ &amp; &lt;x&gt;")
+
+    def test_bad_output_name(self):
+        for bad in ("review.xls", 5, ""):
+            with self.subTest(bad=bad), self.assertRaises(gh.ConfigError):
+                gh.generate_report(self.fx.repos, TARGET, "origin", os.path.join(self.out, "i.html"),
+                                   None, log=lambda m: None, excel_output_file=bad)
 
 
 
