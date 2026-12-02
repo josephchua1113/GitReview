@@ -1976,7 +1976,8 @@ except KeyboardInterrupt:
             self.assertEqual(gh.main(), 0)
         self.assertIn("[SG/alpha] changes", so.getvalue())
         book = read_xlsx(os.path.join(self.base_dir, "r.xlsx"))
-        self.assertEqual(list(book), ["Summary", "SG_19.18.0 - SG_alpha"])
+        self.assertEqual(list(book), ["Overview", "Summary", "SG_19.18.0 - SG_alpha"])
+        self.assertEqual(book["Overview"]["rows"][1], [f"SG/alpha - {TARGET}", 7])
         self.assertEqual(book["Summary"]["rows"][1][0], "SG/alpha")
         self.assertNotIn(TOKEN, so.getvalue())
         with mock.patch.multiple(gh, PROJECT_REPOS=["A/b/c"], BITBUCKET_TOKEN=TOKEN), \
@@ -2053,9 +2054,33 @@ class ExcelTests(unittest.TestCase):
         shutil.rmtree(cls.out, ignore_errors=True)
 
     def test_tabs(self):
-        self.assertEqual(list(self.book), ["Summary", "SG_19.18.0 - alpha", "SG_19.18.0 - delta",
+        self.assertEqual(list(self.book), ["Overview", "Summary", "SG_19.18.0 - alpha", "SG_19.18.0 - delta",
                                            "SG_19.18.0 - eta", "SG_19.18.0 - iota"])
         self.assertEqual([s.name for s in self.report.excel_sheets], list(self.book))
+
+    def test_overview_lists_only_repos_with_changed_files(self):
+        overview = self.book["Overview"]
+        self.assertEqual(overview["rows"], [
+            ["Repo - Branch Name", "Number of files changed"],
+            [f"alpha - {TARGET}", 7],
+            [f"delta - {TARGET}", 1],
+            [f"eta - {TARGET}", 1],
+            [f"iota - {TARGET}", 1],
+        ])
+        for r in self.report.repos:          # left out: no change, errors
+            if r.name not in ("alpha", "delta", "eta", "iota"):
+                self.assertFalse(r.files)
+        self.assertEqual(overview["links"], {
+            "A2": "'SG_19.18.0 - alpha'!A1", "A3": "'SG_19.18.0 - delta'!A1",
+            "A4": "'SG_19.18.0 - eta'!A1", "A5": "'SG_19.18.0 - iota'!A1"})
+
+    def test_overview_without_changes(self):
+        path = os.path.join(self.out, "none.xlsx")
+        quiet = [r for r in self.report.repos if r.state != gh.STATE_CHANGES]
+        gh.write_excel_report(self.report.config, quiet, path)
+        book = read_xlsx(path)
+        self.assertEqual(list(book), ["Overview", "Summary"])
+        self.assertEqual(book["Overview"]["rows"], [["Repo - Branch Name", "Number of files changed"]])
 
     def test_summary_rows(self):
         rows = self.book["Summary"]["rows"]

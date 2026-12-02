@@ -2924,6 +2924,9 @@ STATS_JS = r"""
 #
 # The same data as the two pages, as an .xlsx file written with the standard library
 # (zipfile + XML, no openpyxl needed):
+#   - "Overview" tab (first): one row per repository that has changed files: "<repo> -
+#     <target branch>" and the number of files changed. Repositories with no changed
+#     files (No change, errors) are left out. Each name links to the repository's tab.
 #   - "Summary" tab: one row per changed file of every repository (repository, base
 #     branch, target branch, file, status). Error and No change repositories get one
 #     row with the reason. Each file links to its row on the repository's tab.
@@ -2941,6 +2944,7 @@ STATS_JS = r"""
 #   - Characters XML can't store (control characters other than tab and line break)
 #     are written as Excel's _xHHHH_ escape, which Excel shows as the original.
 
+EXCEL_OVERVIEW_SHEET = "Overview"
 EXCEL_SUMMARY_SHEET = "Summary"
 EXCEL_SHEET_NAME_MAX = 31
 EXCEL_CELL_MAX = 32767
@@ -3103,6 +3107,7 @@ def _filter_range(sheet: Sheet) -> Tuple[int, int]:
 REPO_SHEET_COLUMNS = [("Filename", 45), ("Number of commits", 11), ("Number of users", 11),
                       ("Code diff", 90), ("Type of modification", 22), ("Commit message", 50),
                       ("Timestamp", 26), ("User", 30), ("Commit id", 14)]
+OVERVIEW_COLUMNS = [("Repo - Branch Name", 60), ("Number of files changed", 14)]
 SUMMARY_COLUMNS = [("Project / Repo Name", 32), ("Base Branch", 30), ("Target Branch", 30),
                    ("File", 60), ("Status", 60)]
 
@@ -3158,9 +3163,23 @@ def build_summary_sheet(cfg: Config, reports: Sequence[RepoReport],
     return sheet
 
 
+def build_overview_sheet(cfg: Config, reports: Sequence[RepoReport],
+                         locations: Dict[str, Tuple[str, Dict[str, int]]]) -> Sheet:
+    """The compact first tab: repositories with at least one changed file, and how many."""
+    sheet = Sheet(EXCEL_OVERVIEW_SHEET, [w for _, w in OVERVIEW_COLUMNS])
+    sheet.add_row([(title, XL_HEADER) for title, _ in OVERVIEW_COLUMNS])
+    for r in sorted(reports, key=lambda r: _sort_key(r.name)):
+        if r.state != STATE_CHANGES or not r.files:
+            continue
+        branch = cfg.target.name
+        row = sheet.add_row([(f"{r.name} - {branch}", XL_LINK), (len(r.files), XL_NUMBER)])
+        sheet.links.append((_cell_ref(1, row), _sheet_link(locations[r.name][0], 1)))
+    return sheet
+
+
 def build_workbook(cfg: Config, reports: Sequence[RepoReport]) -> List[Sheet]:
-    """Summary first, then one tab per repository with changes, in name order."""
-    used = {EXCEL_SUMMARY_SHEET.casefold()}
+    """Overview, Summary, then one tab per repository with changes, in name order."""
+    used = {EXCEL_OVERVIEW_SHEET.casefold(), EXCEL_SUMMARY_SHEET.casefold()}
     repo_sheets: List[Sheet] = []
     locations: Dict[str, Tuple[str, Dict[str, int]]] = {}
     for r in sorted(reports, key=lambda r: _sort_key(r.name)):
@@ -3170,7 +3189,8 @@ def build_workbook(cfg: Config, reports: Sequence[RepoReport]) -> List[Sheet]:
         sheet, first_rows = build_repo_sheet(cfg, r, name)
         repo_sheets.append(sheet)
         locations[r.name] = (name, first_rows)
-    return [build_summary_sheet(cfg, reports, locations)] + repo_sheets
+    return ([build_overview_sheet(cfg, reports, locations),
+             build_summary_sheet(cfg, reports, locations)] + repo_sheets)
 
 
 # ---- writing the .xlsx file -------------------------------------------------

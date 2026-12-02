@@ -139,3 +139,10 @@
       - **Timestamps** stay as git's ISO text with the time zone, for example `2024-03-05T10:05:00+08:00`. They sort correctly as text.
     - **Layout.** On every tab the header row is bold and frozen, filters are turned on, long text wraps, and the code diff uses Consolas. Printing is landscape, fitted to the page width.
     - **Checked.** The tests read the workbook back with the standard library and compare every row with the report. They also check that every Summary link lands on the right row and that a 100,000-character diff splits and rejoins exactly. The sample (`sample-review.xlsx`, from the test repositories plus one generated 1,200-line file) opens in openpyxl and LibreOffice.
+30. **"Overview" tab, first in the workbook.**
+    - **Columns.** It has two columns:
+      - **Repo - Branch Name**, for example `PAY/api - release/SG_19.18.0`. The branch is the target branch, without the `origin/` prefix.
+      - **Number of files changed**: the same count as the rows for that repository on the Summary tab and its own tab.
+    - **What's included.** Only repositories with at least one changed file appear. No change repositories, repositories with errors, and repositories whose only commits change no file are left out. The Summary tab still lists every repository with its reason.
+    - **Order and links.** Rows are sorted by repository name, and each name links to that repository's tab.
+    - **Tab order.** The workbook's tabs are now Overview, Summary, then one tab per repository.
