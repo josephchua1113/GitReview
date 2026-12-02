@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Release review page generator.
 
-For every git repository inside REPOS_FOLDER (directly, or inside sub folders down
-to REPO_SEARCH_DEPTH levels), list the commits that are on the target release/hotfix branch but not on the closest lower branch of the
+For every git repository (local mode: inside REPOS_FOLDER, directly or inside sub
+folders down to REPO_SEARCH_DEPTH levels; Bitbucket mode: each PROJECT_REPOS entry,
+fetched into a temporary folder that is deleted afterwards), list the commits that are on the target release/hotfix branch but not on the closest lower branch of the
 same country, grouped by repository and then by file, as one static HTML page.
 
 Rules this script follows:
   * Every value shown comes from git output (log, remote branch list, remote URL).
     Nothing is inferred, summarised, counted or scored.
-  * Only remote-tracking refs (refs/remotes/<REMOTE_NAME>/...) are read. The only
-    command that changes anything is `git fetch <REMOTE_NAME> --prune`, which
-    updates remote-tracking refs. No checkout, merge, pull or working-tree change.
+  * Only remote-tracking refs (refs/remotes/<REMOTE_NAME>/...) are read. In local
+    mode the only command that changes anything is `git fetch <REMOTE_NAME> --prune`,
+    which updates remote-tracking refs. No checkout, merge, pull or working-tree
+    change. Bitbucket mode only writes inside BASE_DIR/_work.
   * Standard library only. git is called with argument lists (no shell).
 
 Run with no arguments:  python git_history.py
@@ -26,6 +28,25 @@ BITBUCKET_BASE_URL = None                   # Bitbucket web address for links, e
 FALLBACK_BASE_BRANCH = "master"             # base used when no lower release/hotfix exists (None = no fallback)
 STATS_OUTPUT_FILE = "stats.html"            # separate per-file statistics page (None = don't create it)
 DIFF_URL_TEMPLATE = None                    # only needed for self-hosted / unrecognised git hosts
+
+# ----- Bitbucket mode (used when PROJECT_REPOS is not empty; REPOS_FOLDER is then ignored) -----
+BITBUCKET_URL   = "https://bitbucket.mycompany.com"   # Bitbucket address (add the context path if any)
+BITBUCKET_TOKEN = ""                        # HTTP access token, or one per project: {"PAY": "...", "CORE": "..."}
+BASE_DIR        = "/path/to/work"           # temporary repositories go in BASE_DIR/_work
+PROJECT_REPOS   = []                        # e.g. ["PAY/api-service", "CORE/web"]; [] = local mode
+PARALLEL_REPOS  = 3                         # repositories fetched at the same time (1 = one at a time)
+FETCH_FILTER    = "blob:none"               # download file contents only when needed (None = everything)
+FETCH_TIMEOUT   = 600                       # seconds before one git command is stopped (None = no limit)
+#
+# Bitbucket mode: for each "PROJECT/repo" the script lists the branches without
+#   downloading anything, then, only if the target and a base branch exist, fetches
+#   just those two branches into a new folder under BASE_DIR/_work, builds that
+#   repository's part of the pages, and deletes the folder. At most PARALLEL_REPOS
+#   repositories are on disk at once. The token is handed to git through environment
+#   variables only: it is never written to the remote URL, .git/config, the command
+#   line or the log. This file holds the token, so don't share or commit it with the
+#   token filled in. A token must be able to read every listed project (a personal
+#   access token), or give one token per project as a dictionary. Needs git 2.31+.
 #
 # BITBUCKET_BASE_URL: set this when your repositories are on Bitbucket. Every link
 #   (commit diff, base -> target compare diff, and file view) is then built from this
@@ -60,6 +81,8 @@ DIFF_URL_TEMPLATE = None                    # only needed for self-hosted / unre
 # =========================
 
 import base64
+import concurrent.futures
+import contextlib
 import dataclasses
 import datetime as _dt
 import gzip
@@ -68,8 +91,14 @@ import html
 import os
 import re
 import string
+import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import urllib.parse
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -147,21 +176,30 @@ class Config:
     bitbucket_base_url: Optional[str] = None
     fallback_base_branch: Optional[str] = None
     stats_output_file: Optional[str] = None
+    bitbucket_url: Optional[str] = None       # set in Bitbucket mode (repositories fetched from here)
+
+    @property
+    def source(self) -> Tuple[str, str]:
+        """Where the repositories come from, as shown at the top of both pages."""
+        if self.bitbucket_url:
+            return "BITBUCKET_URL", self.bitbucket_url
+        return "REPOS_FOLDER", self.repos_folder
 
 
 def load_config(repos_folder, target_branch, remote_name, output_file,
                 diff_url_template, bitbucket_base_url=None, fallback_base_branch=None,
-                stats_output_file=None) -> Config:
+                stats_output_file=None, *, repos_folder_required=True) -> Config:
     """Validate all inputs. Raises ConfigError with a clear message."""
     if not isinstance(target_branch, str) or parse_branch_name(target_branch) is None:
         raise ConfigError(
             f"TARGET_BRANCH {target_branch!r} does not follow the naming convention "
             "<release|hotfix>/<Country>_<Version>, for example 'release/SG_19.18.0' "
             "(Country: letters only; Version: dot-separated numbers).")
-    if not isinstance(repos_folder, str) or not repos_folder:
-        raise ConfigError("REPOS_FOLDER must be a non-empty path.")
-    if not os.path.isdir(repos_folder):
-        raise ConfigError(f"REPOS_FOLDER {repos_folder!r} does not exist or is not a folder.")
+    if repos_folder_required:
+        if not isinstance(repos_folder, str) or not repos_folder:
+            raise ConfigError("REPOS_FOLDER must be a non-empty path.")
+        if not os.path.isdir(repos_folder):
+            raise ConfigError(f"REPOS_FOLDER {repos_folder!r} does not exist or is not a folder.")
     if (not isinstance(remote_name, str) or not remote_name
             or remote_name.startswith("-") or "/" in remote_name or remote_name.strip() != remote_name):
         raise ConfigError(f"REMOTE_NAME {remote_name!r} is not a valid remote name.")
@@ -183,7 +221,8 @@ def load_config(repos_folder, target_branch, remote_name, output_file,
         raise ConfigError("STATS_OUTPUT_FILE must be None or a non-empty path.")
     if stats_output_file and os.path.abspath(stats_output_file) == os.path.abspath(output_file):
         raise ConfigError("STATS_OUTPUT_FILE must be a different file from OUTPUT_FILE.")
-    return Config(os.path.abspath(repos_folder), parse_branch_name(target_branch),
+    folder = os.path.abspath(repos_folder) if repos_folder_required else ""
+    return Config(folder, parse_branch_name(target_branch),
                   remote_name, output_file, template, bb, fallback_base_branch, stats_output_file)
 
 
@@ -245,13 +284,110 @@ def _git_env() -> Dict[str, str]:
     return env
 
 
+@dataclasses.dataclass(frozen=True)
+class GitSession:
+    """Extra settings for the git commands of one repository in Bitbucket mode.
+
+    extra_env: added to git's environment (used to hand git the access token
+               without writing it into any file, URL or command line).
+    timeout:   seconds before a git command is stopped (None = no limit).
+    secrets:   strings masked as *** in every error message.
+    """
+    extra_env: Tuple[Tuple[str, str], ...] = ()
+    timeout: Optional[float] = None
+    secrets: Tuple[str, ...] = ()
+
+    def redact(self, text: str) -> str:
+        return redact(text, self.secrets)
+
+
+def redact(text: str, secrets: Sequence[str]) -> str:
+    """Replace every secret in `text` with ***."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
+
+
+# The session is per thread, so repositories processed in parallel each keep their own
+# token and timeout, and run_git() keeps its simple (repo, args) signature.
+_thread_state = threading.local()
+
+
+@contextlib.contextmanager
+def git_session(session: GitSession):
+    """Apply `session` to every run_git() call made by this thread inside the block."""
+    previous = getattr(_thread_state, "session", None)
+    _thread_state.session = session
+    try:
+        yield
+    finally:
+        _thread_state.session = previous
+
+
+def _current_session() -> GitSession:
+    return getattr(_thread_state, "session", None) or GitSession()
+
+
+# git processes running right now, so they can all be stopped on Ctrl+C
+_running_git: set = set()
+_running_git_lock = threading.Lock()
+
+
 def run_git(repo: str, args: Sequence[str]) -> str:
     """Run git in `repo` and return stdout decoded as UTF-8 (undecodable bytes replaced)."""
-    proc = subprocess.run(["git", "-C", repo, *args], stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_git_env())
+    session = _current_session()
+    env = _git_env()
+    env.update(session.extra_env)
+    # Own process group on Linux/macOS, so git and its helpers can be stopped together.
+    proc = subprocess.Popen(["git", "-C", repo, *args], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                            start_new_session=(os.name != "nt"))
+    with _running_git_lock:
+        _running_git.add(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=session.timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        proc.communicate()
+        raise GitError(args, -1, f"Stopped after {session.timeout:g} seconds (FETCH_TIMEOUT).")
+    except BaseException:            # Ctrl+C: don't leave git running in the background
+        _kill_process_tree(proc)
+        raise
+    finally:
+        with _running_git_lock:
+            _running_git.discard(proc)
     if proc.returncode != 0:
-        raise GitError(args, proc.returncode, proc.stderr.decode("utf-8", errors="replace"))
-    return proc.stdout.decode("utf-8", errors="replace")
+        raise GitError(args, proc.returncode,
+                       session.redact(stderr.decode("utf-8", errors="replace")))
+    return stdout.decode("utf-8", errors="replace")
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Stop git and the helpers it started (git-remote-https, index-pack). A helper left
+    running would keep the output open and, on Windows, files in the folder locked."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def stop_all_git() -> None:
+    """Stop every git process this script is running (used on Ctrl+C)."""
+    with _running_git_lock:
+        running = list(_running_git)
+    for proc in running:
+        _kill_process_tree(proc)
 
 
 # --------------------------------------------------------------------------
@@ -905,80 +1041,553 @@ def group_by_file(commits: Sequence[Commit]):
     return files, no_files
 
 
-def process_repo(cfg: Config, name: str, log: Callable[[str], None]) -> RepoReport:
-    rep = RepoReport(name=name, path=os.path.join(cfg.repos_folder, *name.split("/")))
-    remote = cfg.remote_name
-    target = cfg.target
+@contextlib.contextmanager
+def record_repo_errors(rep: RepoReport):
+    """Turn any exception inside the block into an error entry for this repository,
+    so one failing repository never stops the others."""
     try:
-        try:
-            run_git(rep.path, ["fetch", remote, "--prune"])
-        except GitError as exc:
-            rep.reason = f"Fetch failed, so no data is shown for this repository.\n{exc}"
-            return rep
-
-        sel = select_branches(list_remote_branches(rep.path), remote, target,
-                              cfg.fallback_base_branch)
-        rep.selection = sel
-        for ref, why in sel.ignored:
-            log(f"  [{name}] ignored branch {ref}: {why}")
-
-        if sel.outcome == "no_target":
-            rep.state = STATE_NO_CHANGE
-            rep.reason = f"Branch `{target.name}` not found on remote."
-            return rep
-        if sel.outcome == "no_base":
-            rep.reason = f"No previous branch found for `{target.country}` below `{target.version}`"
-            if sel.fallback_ref:
-                rep.reason += f", and the fallback base branch `{sel.fallback_ref}` was not found on remote."
-            return rep
-        if sel.outcome == "tie":
-            names = ", ".join(f"`{remote}/{b.name}`" for b in sel.tie)
-            rep.reason = (f"More than one candidate branch has the closest lower version, and "
-                          f"they are not one release/ branch plus hotfix/ branches, so no base "
-                          f"branch was chosen: {names}")
-            return rep
-
-        try:
-            remote_url = run_git(rep.path, ["remote", "get-url", remote]).strip()
-        except GitError:
-            remote_url = None
-        rep.links = make_link_builder(remote_url, cfg.diff_url_template, cfg.bitbucket_base_url)
-
-        rep.commits = parse_log(run_git(rep.path, git_log_args(sel.base_ref, sel.target_ref)))
-        if not rep.commits:
-            rep.state = STATE_NO_CHANGE
-            rep.reason = f"No commits on `{sel.target_ref}` that are not on `{sel.base_ref}`."
-            return rep
-        rep.files, rep.no_file_commits = group_by_file(rep.commits)
-        if rep.links.has_file_links:
-            ref = f"refs/remotes/{sel.target_ref}"
-            rep.target_commit = run_git(rep.path, ["rev-parse", "--verify", ref + "^{commit}"]).strip()
-            listing = run_git(rep.path, ["ls-tree", "-r", "-z", "--name-only", "--full-tree",
-                                         rep.target_commit])
-            rep.target_paths = frozenset(p for p in listing.split("\x00") if p)
-        try:
-            all_diffs = repo_diffs(rep.path, sel.base_ref, sel.target_ref)
-            for path, _ in rep.files:
-                rep.diffs[path] = (all_diffs.get(path, ""), "")
-        except (GitError, LogParseError) as exc:
-            # the commit list is still shown; only the code diff column reports the error
-            for path, _ in rep.files:
-                rep.diffs[path] = ("", f"Code diff not available: {exc}")
-        rep.state = STATE_CHANGES
-        return rep
+        yield
     except (GitError, LogParseError, OSError) as exc:
         rep.state = STATE_ERROR
         rep.reason = str(exc)
-        return rep
-    except Exception as exc:  # one failing repository must not stop the others
+    except Exception as exc:
         rep.state = STATE_ERROR
         rep.reason = f"Unexpected error: {type(exc).__name__}: {exc}"
+
+
+def apply_branch_selection(cfg: Config, rep: RepoReport, remote_refs: Sequence[str],
+                           log: Callable[[str], None]) -> bool:
+    """Choose the target and base branch from the remote branch list.
+
+    Records the choice on `rep`. Returns True when both branches were found and the
+    repository should be analysed. Otherwise `rep` already holds the No change or
+    error reason and False is returned."""
+    remote, target = cfg.remote_name, cfg.target
+    sel = select_branches(remote_refs, remote, target, cfg.fallback_base_branch)
+    rep.selection = sel
+    for ref, why in sel.ignored:
+        log(f"  [{rep.name}] ignored branch {ref}: {why}")
+
+    if sel.outcome == "no_target":
+        rep.state = STATE_NO_CHANGE
+        rep.reason = f"Branch `{target.name}` not found on remote."
+        return False
+    if sel.outcome == "no_base":
+        rep.reason = f"No previous branch found for `{target.country}` below `{target.version}`"
+        if sel.fallback_ref:
+            rep.reason += f", and the fallback base branch `{sel.fallback_ref}` was not found on remote."
+        return False
+    if sel.outcome == "tie":
+        names = ", ".join(f"`{remote}/{b.name}`" for b in sel.tie)
+        rep.reason = (f"More than one candidate branch has the closest lower version, and "
+                      f"they are not one release/ branch plus hotfix/ branches, so no base "
+                      f"branch was chosen: {names}")
+        return False
+    return True
+
+
+def analyse_repo(cfg: Config, rep: RepoReport) -> None:
+    """Read commits, files and code diffs for rep.selection's base..target range from the
+    git repository at rep.path. Everything is kept in `rep`, so the repository folder
+    is no longer needed once this returns."""
+    sel = rep.selection
+    try:
+        remote_url = run_git(rep.path, ["remote", "get-url", cfg.remote_name]).strip()
+    except GitError:
+        remote_url = None
+    rep.links = make_link_builder(remote_url, cfg.diff_url_template, cfg.bitbucket_base_url)
+
+    rep.commits = parse_log(run_git(rep.path, git_log_args(sel.base_ref, sel.target_ref)))
+    if not rep.commits:
+        rep.state = STATE_NO_CHANGE
+        rep.reason = f"No commits on `{sel.target_ref}` that are not on `{sel.base_ref}`."
+        return
+    rep.files, rep.no_file_commits = group_by_file(rep.commits)
+    if rep.links.has_file_links:
+        ref = f"refs/remotes/{sel.target_ref}"
+        rep.target_commit = run_git(rep.path, ["rev-parse", "--verify", ref + "^{commit}"]).strip()
+        listing = run_git(rep.path, ["ls-tree", "-r", "-z", "--name-only", "--full-tree",
+                                     rep.target_commit])
+        rep.target_paths = frozenset(p for p in listing.split("\x00") if p)
+    try:
+        all_diffs = repo_diffs(rep.path, sel.base_ref, sel.target_ref)
+        for path, _ in rep.files:
+            rep.diffs[path] = (all_diffs.get(path, ""), "")
+    except (GitError, LogParseError) as exc:
+        # the commit list is still shown; only the code diff column reports the error
+        for path, _ in rep.files:
+            rep.diffs[path] = ("", f"Code diff not available: {exc}")
+    rep.state = STATE_CHANGES
+
+
+def process_repo(cfg: Config, name: str, log: Callable[[str], None]) -> RepoReport:
+    """Local mode: fetch an existing repository under REPOS_FOLDER and analyse it."""
+    rep = RepoReport(name=name, path=os.path.join(cfg.repos_folder, *name.split("/")))
+    with record_repo_errors(rep):
+        try:
+            run_git(rep.path, ["fetch", cfg.remote_name, "--prune"])
+        except GitError as exc:
+            rep.reason = f"Fetch failed, so no data is shown for this repository.\n{exc}"
+            return rep
+        if apply_branch_selection(cfg, rep, list_remote_branches(rep.path), log):
+            analyse_repo(cfg, rep)
+    return rep
+
+
+# --------------------------------------------------------------------------
+# Bitbucket mode: fetch each repository into a temporary folder, then delete it
+# --------------------------------------------------------------------------
+#
+# Used when PROJECT_REPOS is not empty. For each "PROJECT/repo":
+#   1. `git ls-remote` lists the branches. Nothing is downloaded. Branch selection runs
+#      on this list, so a repository with no target, no base or a tie never touches disk.
+#   2. `git init --bare` in a new folder under BASE_DIR/_work, then `git remote add`.
+#   3. Only the target and base branches are fetched, without tags. With FETCH_FILTER
+#      = "blob:none", file contents are downloaded only for the files git needs.
+#   4. analyse_repo() reads commits, files and diffs into memory.
+#   5. The folder is deleted, also after an error.
+# At most PARALLEL_REPOS repositories are on disk at the same time.
+#
+# The token reaches git only through environment variables of the git process
+# (GIT_CONFIG_COUNT, as an http.extraHeader scoped to BITBUCKET_URL). It is never put
+# in the remote URL, in .git/config, on a command line or in a log line.
+
+WORK_FOLDER_NAME = "_work"                        # BASE_DIR/_work holds the temporary folders
+WORK_MARKER_FILE = "git-review-temp-folder.txt"   # only folders with this file are ever deleted
+TEMP_REPO_NAME = "repo.git"                       # the bare repository inside a temporary folder
+MIN_GIT_VERSION = (2, 31)                         # GIT_CONFIG_COUNT needs git 2.31
+BRANCH_LIST_WORKERS = 8                           # parallel `git ls-remote` calls (no disk use)
+DELETE_RETRY_DELAYS = (0.5, 1, 2, 3, 4)           # seconds between delete attempts (Windows locks)
+
+# Settings for each temporary repository: no background jobs that could keep files
+# locked while the folder is being deleted.
+TEMP_REPO_CONFIG = (
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("core.fsmonitor", "false"),
+    ("fetch.writeCommitGraph", "false"),
+    ("core.longpaths", "true"),
+)
+
+_PROJECT_KEY_RE = re.compile(r"^~?[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FETCH_FILTER_RE = re.compile(r"^[a-z:0-9_.=+-]+$")
+
+
+@dataclasses.dataclass(frozen=True)
+class BitbucketRepo:
+    project: str      # project key, e.g. "PAY" ("~user" for a personal repository)
+    slug: str         # repository name, e.g. "api-service"
+
+    @property
+    def name(self) -> str:
+        """Name used on the pages and in the log, e.g. "PAY/api-service"."""
+        return f"{self.project}/{self.slug}"
+
+
+@dataclasses.dataclass(frozen=True)
+class BitbucketSettings:
+    url: str                               # e.g. "https://bitbucket.mycompany.com"
+    tokens: Tuple[Tuple[str, str], ...]    # (project key, token); project "" = every project
+    base_dir: str
+    repos: Tuple[BitbucketRepo, ...]
+    parallel: int = 3
+    fetch_filter: Optional[str] = "blob:none"
+    timeout: Optional[float] = None
+
+    @property
+    def work_root(self) -> str:
+        return os.path.join(self.base_dir, WORK_FOLDER_NAME)
+
+    @property
+    def is_cloud(self) -> bool:
+        return urllib.parse.urlsplit(self.url).hostname == "bitbucket.org"
+
+    def clone_url(self, repo: BitbucketRepo) -> str:
+        if self.is_cloud:
+            return f"{self.url}/{repo.project}/{repo.slug}.git"
+        return f"{self.url}/scm/{repo.project}/{repo.slug}.git"
+
+    def token_for(self, repo: BitbucketRepo) -> Optional[str]:
+        by_project = {project.casefold(): token for project, token in self.tokens}
+        return by_project.get(repo.project.casefold(), by_project.get(""))
+
+    def all_secrets(self) -> Tuple[str, ...]:
+        return tuple(s for repo in self.repos for s in auth_secrets(self, repo))
+
+    def __repr__(self) -> str:   # never print tokens, even by accident
+        return f"BitbucketSettings(url={self.url!r}, repos={len(self.repos)}, tokens=***)"
+
+
+# ---- settings -------------------------------------------------------------
+
+def parse_project_repo(entry) -> BitbucketRepo:
+    """"PAY/api-service" -> BitbucketRepo("PAY", "api-service")."""
+    if not isinstance(entry, str) or entry.count("/") != 1:
+        raise ConfigError(f"PROJECT_REPOS entry {entry!r} must look like 'PROJECT/repo', "
+                          "for example 'PAY/api-service'.")
+    project, slug = entry.strip().split("/")
+    if not _PROJECT_KEY_RE.match(project) or not _REPO_SLUG_RE.match(slug) or slug in (".", ".."):
+        raise ConfigError(f"PROJECT_REPOS entry {entry!r} must look like 'PROJECT/repo', "
+                          "using letters, digits, '.', '_' and '-' only.")
+    return BitbucketRepo(project, slug)
+
+
+def _check_token(token, label: str) -> str:
+    if not isinstance(token, str) or not token.strip():
+        raise ConfigError(f"{label} must be a non-empty token.")
+    if any(ch.isspace() for ch in token.strip()) or any(ord(ch) < 32 for ch in token):
+        raise ConfigError(f"{label} must not contain spaces or line breaks.")
+    return token.strip()
+
+
+def load_bitbucket_settings(url, token, base_dir, project_repos, parallel=3,
+                            fetch_filter="blob:none", timeout=None) -> BitbucketSettings:
+    """Validate the Bitbucket settings. Raises ConfigError before any git call.
+    Error messages never contain a token."""
+    if not isinstance(url, str) or not re.match(r"^https?://[^/\s?#]+(/[^\s?#]*)?$", url.strip()):
+        raise ConfigError(f"BITBUCKET_URL {url!r} must be a web address such as "
+                          "'https://bitbucket.mycompany.com' (no query string or #).")
+    parts = urllib.parse.urlsplit(url.strip())
+    if parts.username or parts.password:
+        raise ConfigError("BITBUCKET_URL must not contain a user name or password. "
+                          "Put the token in BITBUCKET_TOKEN.")
+    url = url.strip().rstrip("/")
+
+    if not isinstance(project_repos, (list, tuple)) or not project_repos:
+        raise ConfigError("PROJECT_REPOS must be a list such as ['PAY/api-service', 'CORE/web'].")
+    repos = tuple(parse_project_repo(e) for e in project_repos)
+    seen = set()
+    for repo in repos:
+        key = repo.name.casefold()
+        if key in seen:
+            raise ConfigError(f"PROJECT_REPOS lists {repo.name!r} more than once.")
+        seen.add(key)
+
+    if isinstance(token, dict):
+        if not token:
+            raise ConfigError("BITBUCKET_TOKEN must not be an empty dictionary.")
+        tokens = tuple((str(p), _check_token(t, f"BITBUCKET_TOKEN[{p!r}]")) for p, t in token.items())
+    else:
+        tokens = (("", _check_token(token, "BITBUCKET_TOKEN")),)
+
+    if not isinstance(base_dir, str) or not base_dir.strip():
+        raise ConfigError("BASE_DIR must be a non-empty folder path.")
+    base_dir = os.path.abspath(base_dir)
+    if os.path.exists(base_dir) and not os.path.isdir(base_dir):
+        raise ConfigError(f"BASE_DIR {base_dir!r} is a file, not a folder.")
+
+    if isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1:
+        raise ConfigError("PARALLEL_REPOS must be a whole number, 1 or more.")
+    if fetch_filter is not None and (not isinstance(fetch_filter, str)
+                                     or not _FETCH_FILTER_RE.match(fetch_filter)):
+        raise ConfigError(f"FETCH_FILTER {fetch_filter!r} must be None or a git filter such as "
+                          "'blob:none'.")
+    if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                                or timeout <= 0):
+        raise ConfigError("FETCH_TIMEOUT must be None or a number of seconds above 0.")
+
+    settings = BitbucketSettings(url, tokens, base_dir, repos, parallel, fetch_filter, timeout)
+    missing = [r.name for r in repos if settings.token_for(r) is None]
+    if missing:
+        raise ConfigError("BITBUCKET_TOKEN has no token for: " + ", ".join(missing))
+    return settings
+
+
+# ---- token -> git ---------------------------------------------------------
+
+def auth_header_value(settings: BitbucketSettings, repo: BitbucketRepo) -> str:
+    """The HTTP Authorization value. Bitbucket Server / Data Center HTTP access tokens
+    use Bearer. Bitbucket Cloud access tokens use Basic with user x-token-auth."""
+    token = settings.token_for(repo)
+    if settings.is_cloud:
+        return "Basic " + base64.b64encode(f"x-token-auth:{token}".encode()).decode()
+    return f"Bearer {token}"
+
+
+def auth_secrets(settings: BitbucketSettings, repo: BitbucketRepo) -> Tuple[str, ...]:
+    """Every form of the token that must never be shown."""
+    header = auth_header_value(settings, repo)
+    return (settings.token_for(repo), header.split(" ", 1)[1])
+
+
+def bitbucket_git_session(settings: BitbucketSettings, repo: BitbucketRepo) -> GitSession:
+    """Environment variables that give git the token for this repository only.
+
+    GIT_CONFIG_COUNT/KEY/VALUE act like `git -c` without putting the value on the
+    command line. The header is scoped to BITBUCKET_URL, so it is never sent anywhere
+    else. credential.helper and GIT_ASKPASS are emptied so that a wrong token gives a
+    clear error instead of a password window, and nothing is saved by a credential
+    manager."""
+    env = (
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", f"http.{settings.url}/.extraHeader"),
+        ("GIT_CONFIG_VALUE_0", "Authorization: " + auth_header_value(settings, repo)),
+        ("GIT_CONFIG_KEY_1", "credential.helper"),
+        ("GIT_CONFIG_VALUE_1", ""),
+        ("GIT_ASKPASS", ""),
+    )
+    return GitSession(extra_env=env, timeout=settings.timeout,
+                      secrets=auth_secrets(settings, repo))
+
+
+def check_git_version() -> None:
+    out = run_git(".", ["version"])
+    m = re.search(r"(\d+)\.(\d+)", out)
+    found = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    if found < MIN_GIT_VERSION:
+        need = ".".join(map(str, MIN_GIT_VERSION))
+        raise ConfigError(f"Bitbucket mode needs git {need} or newer; found {out.strip()!r}.")
+
+
+# ---- git steps --------------------------------------------------------------
+
+def list_remote_heads(cwd: str, url: str, remote: str) -> List[str]:
+    """Branches on the server as "<remote>/<branch>", read with `git ls-remote`
+    (no download), in the same form list_remote_branches() gives after a fetch."""
+    out = run_git(cwd, ["ls-remote", "--heads", url])
+    refs = []
+    for line in out.splitlines():
+        _sha, _, ref = line.partition("\t")
+        if ref.startswith("refs/heads/"):
+            refs.append(f"{remote}/{ref[len('refs/heads/'):]}")
+    return refs
+
+
+def init_temp_repo(folder: str, url: str, remote: str, fetch_filter: Optional[str]) -> str:
+    """Create an empty bare repository in `folder` with `remote` pointing at `url`.
+    Returns the repository path. Bare: nothing is ever checked out."""
+    run_git(folder, ["init", "--quiet", "--bare", TEMP_REPO_NAME])
+    path = os.path.join(folder, TEMP_REPO_NAME)
+    for key, value in TEMP_REPO_CONFIG:
+        run_git(path, ["config", key, value])
+    run_git(path, ["remote", "add", remote, url])
+    if fetch_filter:
+        # what `git clone --filter` sets: lets git download missing file contents later
+        run_git(path, ["config", f"remote.{remote}.promisor", "true"])
+        run_git(path, ["config", f"remote.{remote}.partialclonefilter", fetch_filter])
+    return path
+
+
+def fetch_branches(path: str, remote: str, refs: Sequence[str], fetch_filter: Optional[str]) -> None:
+    """Fetch only the given "<remote>/<branch>" refs, without tags."""
+    prefix = remote + "/"
+    branches = list(dict.fromkeys(r[len(prefix):] for r in refs))
+    refspecs = [f"+refs/heads/{b}:refs/remotes/{remote}/{b}" for b in branches]
+    args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"]
+    if fetch_filter:
+        args.append(f"--filter={fetch_filter}")
+    run_git(path, [*args, remote, *refspecs])
+
+
+# ---- temporary folders ------------------------------------------------------
+
+def create_work_folder(work_root: str, repo: BitbucketRepo) -> str:
+    """A new, uniquely named folder for one repository, marked as ours."""
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", repo.name)
+    folder = tempfile.mkdtemp(prefix=safe_name + "-", dir=work_root)
+    with open(os.path.join(folder, WORK_MARKER_FILE), "w", encoding="utf-8") as fh:
+        fh.write("Temporary folder of git_history.py. It is safe to delete.\n")
+    return folder
+
+
+def _make_writable_and_retry(func, path, _exc_info):
+    """git marks pack files read-only. Windows refuses to delete read-only files."""
+    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    func(path)
+
+
+def _delete_tree(path: str) -> None:
+    if os.path.isdir(path) and not os.path.islink(path):
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_make_writable_and_retry)
+        else:
+            shutil.rmtree(path, onerror=_make_writable_and_retry)
+    else:
+        try:
+            os.remove(path)
+        except PermissionError:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            os.remove(path)
+
+
+def remove_work_folder(folder: str, log: Callable[[str], None]) -> bool:
+    """Delete a temporary folder made by create_work_folder(). Returns True when it is gone.
+
+    Files a virus scanner or the search indexer still holds open are retried for about
+    ten seconds. The marker file is deleted last, so a folder that can't be deleted
+    now keeps it and is deleted at the start of the next run."""
+    if not os.path.isfile(os.path.join(folder, WORK_MARKER_FILE)):
+        log(f"Not deleting {folder}: it has no {WORK_MARKER_FILE}, so it wasn't made by this script.")
+        return False
+    error: Optional[OSError] = None
+    for delay in (0,) + DELETE_RETRY_DELAYS:
+        time.sleep(delay)
+        try:
+            for entry in os.listdir(folder):
+                if entry != WORK_MARKER_FILE:
+                    _delete_tree(os.path.join(folder, entry))
+            _delete_tree(os.path.join(folder, WORK_MARKER_FILE))
+            os.rmdir(folder)
+            return True
+        except FileNotFoundError:
+            if not os.path.exists(folder):
+                return True
+        except OSError as exc:
+            error = exc
+    log(f"WARNING: could not delete {folder} ({error}). It will be deleted on the next run.")
+    return False
+
+
+def clean_work_root(work_root: str, log: Callable[[str], None]) -> None:
+    """Create BASE_DIR/_work, and delete temporary folders an earlier run left behind."""
+    os.makedirs(work_root, exist_ok=True)
+    for entry in sorted(os.listdir(work_root)):
+        folder = os.path.join(work_root, entry)
+        if os.path.isfile(os.path.join(folder, WORK_MARKER_FILE)):
+            log(f"Deleting a temporary folder left by an earlier run: {folder}")
+            remove_work_folder(folder, log)
+
+
+@contextlib.contextmanager
+def temporary_work_folder(work_root: str, repo: BitbucketRepo, log: Callable[[str], None]):
+    """A temporary folder that is deleted when the block ends, also after an error."""
+    folder = create_work_folder(work_root, repo)
+    try:
+        yield folder
+    finally:
+        remove_work_folder(folder, log)
+
+
+# ---- one repository ---------------------------------------------------------
+
+@dataclasses.dataclass
+class BranchListing:
+    refs: List[str] = dataclasses.field(default_factory=list)   # "<remote>/<branch>"
+    error: str = ""                                               # set when listing failed
+
+
+def list_bitbucket_branches(cfg: Config, settings: BitbucketSettings,
+                            repo: BitbucketRepo) -> BranchListing:
+    session = bitbucket_git_session(settings, repo)
+    with git_session(session):
+        try:
+            refs = list_remote_heads(settings.work_root, settings.clone_url(repo), cfg.remote_name)
+            return BranchListing(refs=refs)
+        except (GitError, OSError) as exc:
+            return BranchListing(error=session.redact(str(exc)))
+
+
+def process_bitbucket_repo(cfg: Config, settings: BitbucketSettings, repo: BitbucketRepo,
+                           listing: BranchListing, log: Callable[[str], None]) -> RepoReport:
+    """Bitbucket mode: choose branches from `listing`, then (only if both branches
+    exist) fetch them into a temporary folder, analyse, and delete the folder."""
+    rep = RepoReport(name=repo.name, path=settings.clone_url(repo))
+    if listing.error:
+        rep.reason = ("Could not list the branches on Bitbucket, so no data is shown for "
+                      f"this repository.\n{listing.error}")
         return rep
+    session = bitbucket_git_session(settings, repo)
+    with git_session(session), record_repo_errors(rep):
+        if apply_branch_selection(cfg, rep, listing.refs, log):
+            _fetch_and_analyse(cfg, settings, repo, rep, log)
+    rep.reason = session.redact(rep.reason)
+    rep.path = settings.clone_url(repo)       # the temporary folder no longer exists
+    return rep
+
+
+def _fetch_and_analyse(cfg: Config, settings: BitbucketSettings, repo: BitbucketRepo,
+                       rep: RepoReport, log: Callable[[str], None]) -> None:
+    with temporary_work_folder(settings.work_root, repo, log) as folder:
+        rep.path = init_temp_repo(folder, settings.clone_url(repo), cfg.remote_name,
+                                  settings.fetch_filter)
+        sel = rep.selection
+        try:
+            fetch_branches(rep.path, cfg.remote_name, [sel.target_ref, sel.base_ref],
+                           settings.fetch_filter)
+        except GitError as exc:
+            rep.reason = f"Fetch failed, so no data is shown for this repository.\n{exc}"
+            return
+        analyse_repo(cfg, rep)
+
+
+# ---- all repositories -------------------------------------------------------
+
+def run_in_parallel(func: Callable, items: Sequence, workers: int) -> List:
+    """func(item) for every item, at most `workers` at a time. Results keep the order
+    of `items`. On Ctrl+C, items not started yet are skipped; running ones finish
+    their cleanup first."""
+    if workers <= 1 or len(items) <= 1:
+        return [func(item) for item in items]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(func, item) for item in items]
+        return [f.result() for f in futures]
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        stop_all_git()               # running repositories fail fast and clean up
+        pool.shutdown(wait=True)
+        raise
+    finally:
+        pool.shutdown(wait=True)
+
+
+def thread_safe_log(log: Callable[[str], None], secrets: Sequence[str]) -> Callable[[str], None]:
+    """Log lines from parallel workers one at a time, with every token masked."""
+    lock = threading.Lock()
+
+    def write(message: str) -> None:
+        with lock:
+            log(redact(message, secrets))
+    return write
+
+
+def collect_bitbucket_reports(cfg: Config, settings: BitbucketSettings,
+                              log: Callable[[str], None]) -> List[RepoReport]:
+    """Bitbucket mode: process every PROJECT_REPOS entry. Results keep PROJECT_REPOS order
+    (the pages sort repositories by name anyway)."""
+    log = thread_safe_log(log, settings.all_secrets())
+    check_git_version()
+    clean_work_root(settings.work_root, log)
+
+    log(f"Listing branches of {len(settings.repos)} repositories on {settings.url} ...")
+    listings = run_in_parallel(lambda repo: list_bitbucket_branches(cfg, settings, repo),
+                               settings.repos, BRANCH_LIST_WORKERS)
+
+    def process(item: Tuple[BitbucketRepo, BranchListing]) -> RepoReport:
+        repo, listing = item
+        log(f"Processing {repo.name} ...")
+        rep = process_bitbucket_repo(cfg, settings, repo, listing, log)
+        log_repo_result(rep, log)
+        return rep
+
+    log(f"Fetching up to {settings.parallel} repositories at a time into {settings.work_root}")
+    return run_in_parallel(process, list(zip(settings.repos, listings)), settings.parallel)
 
 
 # --------------------------------------------------------------------------
 # Main entry point
 # --------------------------------------------------------------------------
+
+def log_repo_result(rep: RepoReport, log: Callable[[str], None]) -> None:
+    summary = {STATE_CHANGES: "changes", STATE_NO_CHANGE: "No change",
+               STATE_ERROR: "ERROR"}[rep.state]
+    log(f"  [{rep.name}] {summary}" + (f": {rep.reason}" if rep.reason else ""))
+
+
+def collect_local_reports(cfg: Config, log: Callable[[str], None]) -> Tuple[List[RepoReport], List[str]]:
+    """Local mode: process every repository found under REPOS_FOLDER, in name order."""
+    repo_names, skipped = discover_repos(cfg.repos_folder, REPO_SEARCH_DEPTH)
+    for s in skipped:
+        log(f"Skipped (not a git repository): {s}")
+    reports = []
+    for name in repo_names:
+        log(f"Processing {name} ...")
+        rep = process_repo(cfg, name, log)
+        log_repo_result(rep, log)
+        reports.append(rep)
+    return reports, skipped
+
 
 @dataclasses.dataclass
 class Report:
@@ -993,26 +1602,26 @@ class Report:
 def generate_report(repos_folder, target_branch, remote_name, output_file, diff_url_template,
                     bitbucket_base_url=None, fallback_base_branch=None, stats_output_file=None, *,
                     log: Callable[[str], None] = print,
-                    now: Optional[_dt.datetime] = None) -> Report:
-    """Build the review page. Raises ConfigError for invalid inputs, before any git call."""
+                    now: Optional[_dt.datetime] = None,
+                    bitbucket: Optional["BitbucketSettings"] = None) -> Report:
+    """Build the review page. Raises ConfigError for invalid inputs, before any git call.
+
+    With `bitbucket` (Bitbucket mode) the repositories are fetched one by one from
+    Bitbucket into temporary folders and repos_folder is not used. Without it, every
+    repository found under repos_folder is used (local mode)."""
     cfg = load_config(repos_folder, target_branch, remote_name, output_file, diff_url_template,
-                      bitbucket_base_url, fallback_base_branch, stats_output_file)
+                      bitbucket_base_url, fallback_base_branch, stats_output_file,
+                      repos_folder_required=bitbucket is None)
+    if bitbucket is not None:
+        cfg = dataclasses.replace(cfg, bitbucket_url=bitbucket.url)
     generated = (now or _dt.datetime.now().astimezone()).isoformat(timespec="seconds")
 
     log(f"Target branch {cfg.target.name}: country {cfg.target.country}, "
         f"version {cfg.target.version}")
-    repo_names, skipped = discover_repos(cfg.repos_folder, REPO_SEARCH_DEPTH)
-    for s in skipped:
-        log(f"Skipped (not a git repository): {s}")
-
-    reports = []
-    for name in repo_names:
-        log(f"Processing {name} ...")
-        rep = process_repo(cfg, name, log)
-        summary = {STATE_CHANGES: "changes", STATE_NO_CHANGE: "No change",
-                   STATE_ERROR: "ERROR"}[rep.state]
-        log(f"  [{name}] {summary}" + (f": {rep.reason}" if rep.reason else ""))
-        reports.append(rep)
+    if bitbucket is not None:
+        reports, skipped = collect_bitbucket_reports(cfg, bitbucket, log), []
+    else:
+        reports, skipped = collect_local_reports(cfg, log)
 
     page = render_html(cfg, generated, reports)
     with open(cfg.output_file, "w", encoding="utf-8", newline="\n") as fh:
@@ -1073,7 +1682,7 @@ def render_html(cfg: Config, generated: str, reports: Sequence[RepoReport]) -> s
         w(f'<p class="pagelink"><a href="{esc(_rel_href(cfg.output_file, cfg.stats_output_file))}">'
           "Per-file statistics page →</a></p>\n")
     w('<dl class="facts">\n')
-    for k, v in (("Generated", generated), ("REPOS_FOLDER", cfg.repos_folder),
+    for k, v in (("Generated", generated), cfg.source,
                  ("TARGET_BRANCH", cfg.target.name), ("Country", cfg.target.country),
                  ("Version", cfg.target.version), ("Remote", cfg.remote_name),
                  ("BITBUCKET_BASE_URL", cfg.bitbucket_base_url or ""),
@@ -1903,7 +2512,7 @@ def render_stats_html(cfg: Config, generated: str, reports: Sequence[RepoReport]
     w(f"<h1>Release statistics: <code>{esc(cfg.target.name)}</code></h1>\n")
     w(f'<p class="pagelink"><a href="{esc(review_href)}">← Review page</a></p>\n')
     w('<dl class="facts">\n')
-    for k, v in (("Generated", generated), ("REPOS_FOLDER", cfg.repos_folder),
+    for k, v in (("Generated", generated), cfg.source,
                  ("TARGET_BRANCH", cfg.target.name), ("Country", cfg.target.country),
                  ("Version", cfg.target.version)):
         w(f"<dt>{esc(k)}</dt><dd><code>{esc(v)}</code></dd>\n")
@@ -2127,8 +2736,14 @@ STATS_JS = r"""
 
 def main() -> int:
     try:
+        bitbucket = None
+        if PROJECT_REPOS:
+            bitbucket = load_bitbucket_settings(BITBUCKET_URL, BITBUCKET_TOKEN, BASE_DIR,
+                                                PROJECT_REPOS, PARALLEL_REPOS, FETCH_FILTER,
+                                                FETCH_TIMEOUT)
         generate_report(REPOS_FOLDER, TARGET_BRANCH, REMOTE_NAME, OUTPUT_FILE, DIFF_URL_TEMPLATE,
-                        BITBUCKET_BASE_URL, FALLBACK_BASE_BRANCH, STATS_OUTPUT_FILE)
+                        BITBUCKET_BASE_URL, FALLBACK_BASE_BRANCH, STATS_OUTPUT_FILE,
+                        bitbucket=bitbucket)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2

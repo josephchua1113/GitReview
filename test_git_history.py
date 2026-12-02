@@ -1374,5 +1374,484 @@ class ParseLogTests(unittest.TestCase):
             gh.parse_log("hello\x00world")
 
 
+# --------------------------------------------------------------------------
+# Bitbucket mode
+# --------------------------------------------------------------------------
+
+import http.server
+import sys
+import threading
+import time
+
+TOKEN = "s3cr3t-T0KEN-value"
+
+
+class FakeBitbucket:
+    """A local HTTP server that answers like Bitbucket Server for
+    /scm/<PROJECT>/<repo>.git, using `git http-backend` on the bare repositories in
+    `remotes_dir`. Every request must carry `Authorization: Bearer <token>`."""
+
+    def __init__(self, remotes_dir, tokens):
+        self.remotes_dir = remotes_dir
+        self.tokens = tokens            # project -> token
+        self.requests = []              # (method, path, authorization header)
+        self.delay = 0                  # seconds to wait before answering a fetch
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                fake.handle(self)
+
+            def do_POST(self):
+                fake.handle(self)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _read_body(self, h):
+        if h.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            body = b""
+            while True:
+                size = int(h.rfile.readline().strip(), 16)
+                if size == 0:
+                    h.rfile.readline()
+                    return body
+                body += h.rfile.read(size)
+                h.rfile.readline()
+        return h.rfile.read(int(h.headers.get("Content-Length") or 0))
+
+    def handle(self, h):
+        path, _, query = h.path.partition("?")
+        auth = h.headers.get("Authorization", "")
+        self.requests.append((h.command, path, auth))
+        body = self._read_body(h) if h.command == "POST" else b""
+        if self.delay and b"command=fetch" in body:     # slow down downloads only
+            time.sleep(self.delay)
+        m = re.match(r"^/scm/([^/]+)/([^/]+\.git)(/.*)$", path)
+        if not m:
+            h.send_error(404)
+            return
+        project, repo, rest = m.groups()
+        if auth != f"Bearer {self.tokens.get(project)}":
+            h.send_response(401)
+            h.send_header("WWW-Authenticate", 'Basic realm="Bitbucket"')
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return
+        env = {"PATH": os.environ.get("PATH", ""), "GIT_PROJECT_ROOT": self.remotes_dir,
+               "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": f"/{repo}{rest}",
+               "REQUEST_METHOD": h.command, "QUERY_STRING": query,
+               "CONTENT_TYPE": h.headers.get("Content-Type", ""),
+               "CONTENT_LENGTH": str(len(body)), "REMOTE_ADDR": "127.0.0.1",
+               "GIT_PROTOCOL": h.headers.get("Git-Protocol", ""),
+               "HTTP_CONTENT_ENCODING": h.headers.get("Content-Encoding", ""),
+               "GIT_CONFIG_NOSYSTEM": "1", "HOME": self.remotes_dir,
+               "GIT_CONFIG_COUNT": "2",
+               "GIT_CONFIG_KEY_0": "uploadpack.allowFilter", "GIT_CONFIG_VALUE_0": "true",
+               "GIT_CONFIG_KEY_1": "uploadpack.allowAnySHA1InWant", "GIT_CONFIG_VALUE_1": "true"}
+        out = subprocess.run(["git", "http-backend"], input=body, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+        head, _, payload = out.partition(b"\r\n\r\n")
+        status, headers = 200, []
+        for line in head.decode("latin-1").split("\r\n"):
+            key, _, value = line.partition(":")
+            if key.lower() == "status":
+                status = int(value.strip().split()[0])
+            elif key:
+                headers.append((key, value.strip()))
+        h.send_response(status)
+        for key, value in headers:
+            h.send_header(key, value)
+        h.send_header("Content-Length", str(len(payload)))
+        h.end_headers()
+        h.wfile.write(payload)
+
+
+REPO_SLUGS = ["alpha", "beta", "gamma", "delta", "eta", "theta", "iota", "epsilon", "zeta"]
+
+
+class BitbucketModeTests(unittest.TestCase):
+    """PROJECT_REPOS: each repository is fetched from a (local, fake) Bitbucket server
+    into a temporary folder that is deleted afterwards."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = Fixture()
+        cls.server = FakeBitbucket(cls.fx.remotes, {"SG": TOKEN, "OTHER": "other-token-42"})
+        cls.local_report, _ = run_report(cls.fx.repos)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        cls.fx.cleanup()
+
+    def setUp(self):
+        self.base_dir = tempfile.mkdtemp(prefix="ghbb-")
+        self.addCleanup(shutil.rmtree, self.base_dir, ignore_errors=True)
+        self.server.requests.clear()
+        self.server.delay = 0
+
+    def settings(self, repos=None, token=TOKEN, parallel=3, fetch_filter="blob:none", timeout=60):
+        repos = repos if repos is not None else [f"SG/{s}" for s in REPO_SLUGS]
+        return gh.load_bitbucket_settings(self.server.url, token, self.base_dir, repos,
+                                          parallel, fetch_filter, timeout)
+
+    def run_bb(self, settings, stats=True):
+        logs = []
+        out = os.path.join(self.base_dir, "out", "index.html")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        stats_out = os.path.join(self.base_dir, "out", "stats.html") if stats else None
+        rep = gh.generate_report("/does/not/matter", TARGET, "origin", out, None, None, None,
+                                 stats_out, log=logs.append, bitbucket=settings)
+        return rep, logs
+
+    def work_folders(self):
+        root = os.path.join(self.base_dir, gh.WORK_FOLDER_NAME)
+        return sorted(os.listdir(root)) if os.path.isdir(root) else []
+
+    # ---- results ----------------------------------------------------------
+
+    def test_same_results_as_local_mode(self):
+        rep, _ = self.run_bb(self.settings())
+        local = {r.name: r for r in self.local_report.repos}
+        self.assertEqual([r.name for r in rep.repos], [f"SG/{s}" for s in REPO_SLUGS])
+        for r in rep.repos:
+            slug = r.name.split("/", 1)[1]
+            loc = local[slug]
+            with self.subTest(repo=slug):
+                self.assertEqual(r.state, loc.state)
+                self.assertEqual(r.base_branch, loc.base_branch)
+                self.assertEqual(r.target_branch, loc.target_branch)
+                self.assertEqual([c.hash for c in r.commits], [c.hash for c in loc.commits])
+                self.assertEqual([(p, [(c.hash, ch.status, ch.old_path) for c, ch in e]) for p, e in r.files],
+                                 [(p, [(c.hash, ch.status, ch.old_path) for c, ch in e]) for p, e in loc.files])
+                self.assertEqual(r.diffs, loc.diffs)
+                if slug != "zeta":
+                    self.assertEqual(r.reason, loc.reason)
+        # the review page has the same entries as in local mode, and alpha's are exact
+        def entries(page):
+            out = []
+            for e in extract(page).entries:
+                e = dict(e, repo=e["repo"].rsplit("/", 1)[-1])
+                out.append(sorted(e.items()))
+            return sorted(out)
+        self.assertEqual(entries(rep.html), entries(self.local_report.html))
+        got = {}
+        for e in extract(rep.html).entries:
+            if e["repo"] == "repo/SG/alpha":
+                got.setdefault(e["path"], []).append(
+                    (e.get("status"), e["msg"], e["date"], e["hash"], e["name"],
+                     e["email"].strip("<>"), e.get("old")))
+        self.assertEqual(got, self.fx.expected["alpha"])
+
+    def test_page_shows_bitbucket_url_and_links(self):
+        rep, _ = self.run_bb(self.settings(repos=["SG/alpha"]))
+        self.assertIn(f"<dt>BITBUCKET_URL</dt><dd><code>{self.server.url}</code></dd>", rep.html)
+        self.assertNotIn("<dt>REPOS_FOLDER</dt>", rep.html)
+        self.assertIn(f"{self.server.url}/projects/SG/repos/alpha/compare/diff?", rep.html)
+        self.assertIn(f"{self.server.url}/projects/SG/repos/alpha/browse/", rep.stats_html)
+
+    def test_unreachable_repository_is_an_error(self):
+        rep, _ = self.run_bb(self.settings(repos=["SG/zeta", "SG/nope"]))
+        for r in rep.repos:
+            self.assertEqual(r.state, gh.STATE_ERROR)
+            self.assertIn("Could not list the branches on Bitbucket", r.reason)
+
+    # ---- disk use ---------------------------------------------------------
+
+    def test_work_folders_deleted_and_only_needed_repos_fetched(self):
+        created = []
+        real = gh.create_work_folder
+        def spy(root, repo):
+            created.append(repo.name)
+            return real(root, repo)
+        with mock.patch.object(gh, "create_work_folder", side_effect=spy):
+            self.run_bb(self.settings())
+        self.assertEqual(self.work_folders(), [])
+        # beta (no target), gamma/theta (no base / tie), zeta (listing failed): nothing downloaded
+        self.assertEqual(sorted(created), ["SG/alpha", "SG/delta", "SG/epsilon", "SG/eta"])
+
+    def test_at_most_parallel_repos_on_disk(self):
+        lock = threading.Lock()
+        state = {"now": 0, "max": 0}
+        real_create, real_remove = gh.create_work_folder, gh.remove_work_folder
+        def create(root, repo):
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.2)                        # make overlaps likely
+            return real_create(root, repo)
+        def remove(folder, log):
+            ok = real_remove(folder, log)
+            with lock:
+                state["now"] -= 1
+            return ok
+        many = [f"SG/{s}" for s in ("alpha", "delta", "eta", "epsilon")]
+        for parallel in (1, 2):
+            state.update(now=0, max=0)
+            with mock.patch.object(gh, "create_work_folder", side_effect=create), \
+                 mock.patch.object(gh, "remove_work_folder", side_effect=remove):
+                rep, _ = self.run_bb(self.settings(repos=many, parallel=parallel))
+            self.assertEqual(state["max"], parallel)
+            self.assertTrue(all(r.state == gh.STATE_CHANGES for r in rep.repos if r.name != "SG/epsilon"))
+
+    def test_fetch_gets_two_branches_without_file_contents(self):
+        s = self.settings(repos=["SG/alpha"])
+        repo = s.repos[0]
+        folder = tempfile.mkdtemp(dir=self.base_dir)
+        with gh.git_session(gh.bitbucket_git_session(s, repo)):
+            path = gh.init_temp_repo(folder, s.clone_url(repo), "origin", "blob:none")
+            gh.fetch_branches(path, "origin", ["origin/" + TARGET, "origin/hotfix/SG_19.17.1"], "blob:none")
+            refs = gh.run_git(path, ["for-each-ref", "--format=%(refname)"]).split()
+            missing = gh.run_git(path, ["rev-list", "--objects", "--missing=print", "--all"])
+            tags = gh.run_git(path, ["tag"]).strip()
+        self.assertEqual(sorted(refs), ["refs/remotes/origin/hotfix/SG_19.17.1",
+                                        "refs/remotes/origin/" + TARGET])
+        self.assertIn("\n?", "\n" + missing)       # file contents were not downloaded
+        self.assertEqual(tags, "")
+        self.assertFalse(os.path.exists(os.path.join(path, "HEAD.lock")))
+        self.assertTrue(os.path.isfile(os.path.join(path, "HEAD")))   # bare: no working tree
+        self.assertFalse(os.path.exists(os.path.join(path, ".git")))
+
+    def test_without_filter_same_result(self):
+        rep, _ = self.run_bb(self.settings(repos=["SG/alpha"], fetch_filter=None))
+        loc = next(r for r in self.local_report.repos if r.name == "alpha")
+        self.assertEqual(rep.repos[0].diffs, loc.diffs)
+
+    # ---- token ------------------------------------------------------------
+
+    def test_token_sent_only_as_header_and_never_stored_or_shown(self):
+        argv, files_seen = [], []
+        real_popen, real_analyse = gh.subprocess.Popen, gh.analyse_repo
+        def popen(args, *a, **kw):
+            argv.append(list(args))
+            return real_popen(args, *a, **kw)
+        def analyse(cfg, rep):
+            # while the repository exists: read every file in it
+            for root, _, names in os.walk(os.path.dirname(rep.path)):
+                for n in names:
+                    with open(os.path.join(root, n), "rb") as fh:
+                        files_seen.append((n, fh.read()))
+            return real_analyse(cfg, rep)
+        with mock.patch.object(gh.subprocess, "Popen", side_effect=popen), \
+             mock.patch.object(gh, "analyse_repo", side_effect=analyse):
+            rep, logs = self.run_bb(self.settings(repos=["SG/alpha", "SG/delta"]))
+        self.assertTrue(files_seen and argv)
+        self.assertTrue(any(n == "config" for n, _ in files_seen))
+        for n, data in files_seen:
+            self.assertNotIn(TOKEN.encode(), data, n)
+        for args in argv:
+            self.assertNotIn(TOKEN, " ".join(args))
+        self.assertNotIn(TOKEN, "\n".join(logs) + rep.html + rep.stats_html)
+        # every request to the server carried the header; the remote URL has no user/password
+        self.assertTrue(self.server.requests)
+        self.assertTrue(all(auth == f"Bearer {TOKEN}" for _, _, auth in self.server.requests))
+        self.assertTrue(all(r.links.available for r in rep.repos))
+
+    def test_wrong_token_is_an_error_and_masked(self):
+        bad = "WRONG-token-123"
+        rep, logs = self.run_bb(self.settings(repos=["SG/alpha"], token=bad))
+        r = rep.repos[0]
+        self.assertEqual(r.state, gh.STATE_ERROR)
+        self.assertIn("Could not list the branches", r.reason)
+        self.assertNotIn(bad, "\n".join(logs) + rep.html + r.reason)
+        self.assertEqual(self.work_folders(), [])
+
+    def test_one_token_per_project(self):
+        s = gh.load_bitbucket_settings(self.server.url, {"SG": TOKEN, "OTHER": "other-token-42"},
+                                       self.base_dir, ["SG/alpha", "OTHER/delta"], 2, "blob:none", 60)
+        rep, logs = self.run_bb(s)
+        self.assertEqual([r.state for r in rep.repos], [gh.STATE_CHANGES, gh.STATE_CHANGES])
+        by_project = {}
+        for _, path, auth in self.server.requests:
+            by_project.setdefault(path.split("/")[2], set()).add(auth)
+        self.assertEqual(by_project, {"SG": {f"Bearer {TOKEN}"}, "OTHER": {"Bearer other-token-42"}})
+        self.assertNotIn("other-token-42", "\n".join(logs))
+
+    def test_redaction_of_git_errors(self):
+        session = gh.GitSession(secrets=("abc123",))
+        with gh.git_session(session):
+            with self.assertRaises(gh.GitError) as cm:
+                gh.run_git(self.base_dir, ["rev-parse", "--verify", "abc123"])
+        self.assertNotIn("abc123", cm.exception.stderr)
+        self.assertEqual(gh.redact("x abc123 y", ["abc123"]), "x *** y")
+        self.assertNotIn(TOKEN, repr(self.settings()))
+
+    # ---- failures and cleanup ----------------------------------------------
+
+    def test_fetch_failure_still_deletes_folder(self):
+        def boom(*a, **kw):
+            raise gh.GitError(["fetch"], 128, "fatal: the remote end hung up")
+        with mock.patch.object(gh, "fetch_branches", side_effect=boom):
+            rep, _ = self.run_bb(self.settings(repos=["SG/alpha", "SG/delta"]))
+        for r in rep.repos:
+            self.assertEqual(r.state, gh.STATE_ERROR)
+            self.assertIn("Fetch failed", r.reason)
+        self.assertEqual(self.work_folders(), [])
+
+    def test_unexpected_error_still_deletes_folder(self):
+        with mock.patch.object(gh, "repo_diffs", side_effect=RuntimeError("bang")), \
+             mock.patch.object(gh, "parse_log", side_effect=RuntimeError("bang")):
+            rep, _ = self.run_bb(self.settings(repos=["SG/alpha"]))
+        self.assertEqual(rep.repos[0].state, gh.STATE_ERROR)
+        self.assertIn("RuntimeError: bang", rep.repos[0].reason)
+        self.assertEqual(self.work_folders(), [])
+
+    def test_timeout_stops_git(self):
+        self.server.delay = 5
+        t0 = time.monotonic()
+        rep, _ = self.run_bb(self.settings(repos=["SG/alpha"], timeout=0.5))
+        self.assertLess(time.monotonic() - t0, 4)
+        self.assertEqual(rep.repos[0].state, gh.STATE_ERROR)
+        self.assertIn("Stopped after 0.5 seconds", rep.repos[0].reason)
+
+    @unittest.skipIf(os.name == "nt", "sends SIGINT")
+    def test_ctrl_c_stops_git_and_deletes_folders(self):
+        import signal
+        self.server.delay = 30          # the fetch hangs until Ctrl+C
+        script = os.path.join(self.base_dir, "run.py")
+        here = os.path.dirname(os.path.abspath(gh.__file__))
+        with open(script, "w") as fh:
+            fh.write(f"""import sys; sys.path.insert(0, {here!r})
+import git_history as gh
+s = gh.load_bitbucket_settings({self.server.url!r}, {TOKEN!r}, {self.base_dir!r},
+                               ["SG/alpha", "SG/delta"], 2, "blob:none", None)
+try:
+    gh.generate_report("/x", {TARGET!r}, "origin", {os.path.join(self.base_dir, "i.html")!r},
+                       None, log=lambda m: None, bitbucket=s)
+except KeyboardInterrupt:
+    print("interrupted")
+""")
+        proc = subprocess.Popen([sys.executable, script], stdout=subprocess.PIPE)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and len(self.work_folders()) < 2:
+            time.sleep(0.05)
+        self.assertEqual(len(self.work_folders()), 2)     # both repositories are mid-fetch
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        out, _ = proc.communicate(timeout=20)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertIn(b"interrupted", out)
+        self.assertEqual(self.work_folders(), [])
+
+    def test_leftover_folders_cleaned_but_unmarked_folders_kept(self):
+        root = os.path.join(self.base_dir, gh.WORK_FOLDER_NAME)
+        os.makedirs(root)
+        old = gh.create_work_folder(root, gh.BitbucketRepo("SG", "old"))
+        os.makedirs(os.path.join(old, "repo.git", "objects"))
+        mine = os.path.join(root, "my-own-folder")
+        os.makedirs(mine)
+        self.run_bb(self.settings(repos=["SG/beta"]))
+        self.assertEqual(self.work_folders(), ["my-own-folder"])
+
+    def test_read_only_files_are_deleted(self):
+        root = os.path.join(self.base_dir, gh.WORK_FOLDER_NAME)
+        os.makedirs(root)
+        folder = gh.create_work_folder(root, gh.BitbucketRepo("SG", "ro"))
+        pack = os.path.join(folder, "repo.git", "objects", "pack")
+        os.makedirs(pack)
+        f = os.path.join(pack, "pack-1.pack")
+        with open(f, "w") as fh:
+            fh.write("x")
+        os.chmod(f, 0o444)
+        self.assertTrue(gh.remove_work_folder(folder, lambda m: None))
+        self.assertFalse(os.path.exists(folder))
+
+    def test_locked_file_is_retried_then_left_for_next_run(self):
+        root = os.path.join(self.base_dir, gh.WORK_FOLDER_NAME)
+        os.makedirs(root)
+        real = gh._delete_tree
+        calls = {"n": 0}
+        def flaky(path):
+            if not path.endswith(gh.WORK_MARKER_FILE):
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError(32, "The process cannot access the file")
+            return real(path)
+        folder = gh.create_work_folder(root, gh.BitbucketRepo("SG", "locked"))
+        os.makedirs(os.path.join(folder, "repo.git"))
+        with mock.patch.object(gh, "_delete_tree", side_effect=flaky), \
+             mock.patch.object(gh.time, "sleep") as sleep:
+            self.assertTrue(gh.remove_work_folder(folder, lambda m: None))
+        self.assertFalse(os.path.exists(folder))
+        self.assertEqual(sleep.call_count, 3)          # first try + 2 retries
+
+        folder = gh.create_work_folder(root, gh.BitbucketRepo("SG", "locked"))
+        os.makedirs(os.path.join(folder, "repo.git"))
+        logs = []
+        with mock.patch.object(gh, "_delete_tree", side_effect=PermissionError(32, "locked")), \
+             mock.patch.object(gh.time, "sleep"):
+            self.assertFalse(gh.remove_work_folder(folder, logs.append))
+        self.assertTrue(os.path.isfile(os.path.join(folder, gh.WORK_MARKER_FILE)))   # still marked
+        self.assertIn("deleted on the next run", logs[-1])
+        gh.clean_work_root(root, lambda m: None)
+        self.assertFalse(os.path.exists(folder))
+
+    def test_never_deletes_unmarked_folder(self):
+        folder = os.path.join(self.base_dir, "precious")
+        os.makedirs(folder)
+        logs = []
+        self.assertFalse(gh.remove_work_folder(folder, logs.append))
+        self.assertTrue(os.path.isdir(folder))
+
+    # ---- settings ---------------------------------------------------------
+
+    def test_settings_validation(self):
+        ok = dict(url="https://bb.example.com/", token="t", base_dir=self.base_dir,
+                  project_repos=["PAY/api", "CORE/web"])
+        s = gh.load_bitbucket_settings(**ok)
+        self.assertEqual(s.url, "https://bb.example.com")
+        self.assertEqual(s.clone_url(s.repos[0]), "https://bb.example.com/scm/PAY/api.git")
+        self.assertEqual([r.name for r in s.repos], ["PAY/api", "CORE/web"])
+        cloud = gh.load_bitbucket_settings(**{**ok, "url": "https://bitbucket.org"})
+        self.assertEqual(cloud.clone_url(cloud.repos[0]), "https://bitbucket.org/PAY/api.git")
+        self.assertTrue(gh.auth_header_value(cloud, cloud.repos[0]).startswith("Basic "))
+        bad_cases = [
+            {"url": "https://user:pw@bb.example.com"}, {"url": "bb.example.com"},
+            {"project_repos": []}, {"project_repos": ["api"]}, {"project_repos": ["A/b/c"]},
+            {"project_repos": ["PAY/api", "pay/API"]}, {"project_repos": "PAY/api"},
+            {"token": ""}, {"token": "a b"}, {"token": "a\nb"}, {"token": {"PAY": "x"}},
+            {"token": None}, {"base_dir": ""},
+        ]
+        for bad in bad_cases:
+            with self.subTest(bad=bad), self.assertRaises(gh.ConfigError):
+                gh.load_bitbucket_settings(**{**ok, **bad})
+        for kw in ({"parallel": 0}, {"parallel": True}, {"fetch_filter": "blob none"},
+                   {"timeout": 0}, {"timeout": "5"}):
+            with self.subTest(kw=kw), self.assertRaises(gh.ConfigError):
+                gh.load_bitbucket_settings(**ok, **kw)
+        # a ConfigError never shows the token
+        with self.assertRaises(gh.ConfigError) as cm:
+            gh.load_bitbucket_settings(**{**ok, "token": "SECRET value"})
+        self.assertNotIn("SECRET", str(cm.exception))
+
+    def test_main_uses_bitbucket_mode_when_project_repos_set(self):
+        out = os.path.join(self.base_dir, "index.html")
+        with mock.patch.multiple(gh, PROJECT_REPOS=["SG/alpha"], BITBUCKET_URL=self.server.url,
+                                 BITBUCKET_TOKEN=TOKEN, BASE_DIR=self.base_dir, PARALLEL_REPOS=1,
+                                 FETCH_FILTER="blob:none", FETCH_TIMEOUT=60, TARGET_BRANCH=TARGET,
+                                 REPOS_FOLDER="/does/not/exist", OUTPUT_FILE=out,
+                                 STATS_OUTPUT_FILE=None, FALLBACK_BASE_BRANCH=None), \
+             contextlib.redirect_stdout(io.StringIO()) as so:
+            self.assertEqual(gh.main(), 0)
+        self.assertIn("[SG/alpha] changes", so.getvalue())
+        self.assertNotIn(TOKEN, so.getvalue())
+        with mock.patch.multiple(gh, PROJECT_REPOS=["bad"]), \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(gh.main(), 2)
+        self.assertIn("PROJECT_REPOS", err.getvalue())
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
